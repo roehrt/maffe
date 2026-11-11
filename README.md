@@ -10,7 +10,7 @@ its correctness.
 ## Python Library
 
 ```sh
-python -m pip install maffe
+pip install maffe
 ```
 
 Usage example:
@@ -79,3 +79,25 @@ To build the competition binaries, which were submitted to optil.io and to the P
 
 This writes static binaries `maffe-exact`, `maffe-heuristic`, and `maffe-lowerbound` to `dist-competition/`.
 However, for non-competition use, we recommend the default build.
+
+## Citation
+
+If you use `maffe`, please cite:
+
+```bibtex
+@inproceedings{HoofR26,
+  author    = {Anton Hoof and
+               Tobias R{\"{o}}hr},
+  editor    = {Tuukka Korhonen and Michael Lampis},
+  title     = {{PACE} Solver Description: {Maffe} - A Lagrangian Approach to
+               Maximum Agreement Forests},
+  booktitle = {21st International Symposium on Parameterized and Exact Computation,
+               {IPEC} 2026, L'Aquila, Italy, September 2-4, 2026},
+  series    = {LIPIcs},
+  pages     = {33:1--33:4},
+  publisher = {Schloss Dagstuhl - Leibniz-Zentrum f{\"u}r Informatik},
+  year      = {2026},
+  url       = {https://doi.org/10.4230/LIPIcs.IPEC.2026.33},
+  doi       = {10.4230/LIPIcs.IPEC.2026.33}
+}
+```

@@ -312,7 +312,7 @@ Blocks Presolved::lift(Blocks blocks) const {
     return blocks;
 }
 
-Instance restrict(const Instance &instance, const std::vector<int> &leaves) {
+Instance induced_instance(const Instance &instance, const std::vector<int> &leaves) {
     auto trees = instance.trees;
     for (int a = 0; a < static_cast<int>(instance.labels.size()); ++a)
         if (!std::ranges::contains(leaves, a))

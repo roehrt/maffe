@@ -86,7 +86,13 @@ namespace {
     const bool rooted
 ) {
     py::gil_scoped_release release;
-    return rooted ? maffe::restrict({tree}, partition) : maffe::experimental::restrict_unrooted(tree, partition);
+    return rooted ? maffe::induced_forest(tree, partition) : maffe::experimental::induced_forest_unrooted(tree, partition);
+}
+
+[[nodiscard]] const std::string& first_tree(const std::vector<std::string>& trees) {
+    if (trees.empty())
+        throw py::value_error("instance must contain at least one tree");
+    return trees.front();
 }
 
 void warn_deprecated(const char* const message) {
@@ -224,7 +230,7 @@ PYBIND11_MODULE(maffe, m) {
         "restrict_tree",
         [](const std::vector<std::string>& trees, const std::vector<std::string>& leaves) {
             warn_deprecated("restrict_tree is deprecated, use induced_subtree(tree, leaves)");
-            return maffe::restrict(trees, leaves);
+            return maffe::induced_subtree(first_tree(trees), leaves);
         },
         py::arg("trees"),
         py::arg("leaves")
@@ -233,7 +239,7 @@ PYBIND11_MODULE(maffe, m) {
         "restrict_solution",
         [](const std::vector<std::string>& trees, const std::vector<std::vector<std::string>>& partition) {
             warn_deprecated("restrict_solution is deprecated, use induced_forest(tree, partition)");
-            return maffe::restrict(trees, partition);
+            return maffe::induced_forest(first_tree(trees), partition);
         },
         py::arg("trees"),
         py::arg("partition")

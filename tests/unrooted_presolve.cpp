@@ -201,7 +201,7 @@ int split_optimum(const Instance &instance, const std::vector<int> &small) {
     const auto optimum = [&](std::vector<int> leaves, std::optional<int> extra = std::nullopt) {
         if (extra)
             leaves.push_back(*extra);
-        return Checker(restrict(instance, leaves)).optimum();
+        return Checker(induced_instance(instance, leaves)).optimum();
     };
     const int alone = optimum(small);
     if (optimum(small, large.front()) == alone)

@@ -26,7 +26,7 @@ UnrootedResult solve_unrooted(
 
 // The subtrees of an unrooted binary tree induced by each set of leaves. With
 // three or more leaves, the top of the Newick tree has three children.
-std::vector<std::string> restrict_unrooted(
+std::vector<std::string> induced_forest_unrooted(
     const std::string &tree,
     const std::vector<std::vector<std::string>> &partition);
 

@@ -23,9 +23,10 @@ struct SolveOptions {
 std::vector<std::vector<std::string>> solve(const std::vector<std::string>& trees);
 std::vector<std::vector<std::string>> solve(const std::vector<std::string>& trees, const SolveOptions& options);
 
-std::string restrict(const std::vector<std::string>& trees, const std::vector<std::string>& leaves);
-std::vector<std::string> restrict(
-    const std::vector<std::string>& trees,
+// The subtrees of a rooted binary tree induced by one or by several sets of leaves.
+std::string induced_subtree(const std::string& tree, const std::vector<std::string>& leaves);
+std::vector<std::string> induced_forest(
+    const std::string& tree,
     const std::vector<std::vector<std::string>>& partition
 );
 

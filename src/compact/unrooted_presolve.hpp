@@ -69,7 +69,7 @@ struct Presolved {
 };
 
 // The induced instance on the given leaves, renumbered in that order.
-Instance restrict(const Instance &instance, const std::vector<int> &leaves);
+Instance induced_instance(const Instance &instance, const std::vector<int> &leaves);
 
 // The smaller side of a most balanced split with at least two leaves on either
 // side that is present in every tree; empty if there is none.

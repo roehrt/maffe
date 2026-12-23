@@ -531,7 +531,7 @@ std::string quote(const std::string &label) {
 
 enum class Top { TWO_CHILDREN, THREE_CHILDREN };
 
-std::string restrict_block(const Instance &instance, const std::vector<int> &block, const Top top = Top::TWO_CHILDREN) {
+std::string induced_subtree(const Instance &instance, const std::vector<int> &block, const Top top = Top::TWO_CHILDREN) {
     if (block.size() == 1)
         return quote(instance.labels[block[0]]) + ";";
     Graph graph = instance.trees.front();
@@ -566,7 +566,7 @@ std::string restrict_block(const Instance &instance, const std::vector<int> &blo
         if (parts.size() == 1)
             return parts[0];
         if (parts.size() != 2)
-            throw std::logic_error("invalid unrooted restriction");
+            throw std::logic_error("invalid induced subtree");
         return "(" + parts[0] + "," + parts[1] + ")";
     };
     // Serialize from the first leaf's edge, or from the inner vertex next to it.
@@ -582,7 +582,7 @@ void set_partition(UnrootedResult &result, const Instance &instance, const Block
         auto &labels = result.partition.emplace_back();
         for (int a : block)
             labels.push_back(instance.labels[a]);
-        result.forest.push_back(restrict_block(instance, block));
+        result.forest.push_back(induced_subtree(instance, block));
     }
     result.objective = static_cast<double>(blocks.size());
 }
@@ -683,7 +683,7 @@ Solution solve_instance(const Instance &instance, const UnrootedOptions &options
 Solution solve_split(const Instance &instance, const std::vector<int> &small, const std::vector<int> &large,
                      const UnrootedOptions &options, const Budget &budget) {
     const auto solve = [&](std::vector<int> leaves, const Budget &limit) {
-        Solution solution = solve_instance(restrict(instance, leaves), options, limit);
+        Solution solution = solve_instance(induced_instance(instance, leaves), options, limit);
         for (auto &block : solution.blocks)
             for (int &v : block)
                 v = leaves[v];
@@ -774,7 +774,7 @@ UnrootedResult solve_unrooted(const std::vector<std::string> &input, const Unroo
     return result;
 }
 
-std::vector<std::string> restrict_unrooted(
+std::vector<std::string> induced_forest_unrooted(
     const std::string &tree,
     const std::vector<std::vector<std::string>> &partition) {
     const Instance instance = parse({tree});
@@ -789,7 +789,7 @@ std::vector<std::string> restrict_unrooted(
                 throw std::invalid_argument("unknown leaf name");
             block.insert(static_cast<int>(it - instance.labels.begin()));
         }
-        forest.push_back(restrict_block(instance, {block.begin(), block.end()}, Top::THREE_CHILDREN));
+        forest.push_back(induced_subtree(instance, {block.begin(), block.end()}, Top::THREE_CHILDREN));
     }
     return forest;
 }

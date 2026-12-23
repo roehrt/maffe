@@ -261,12 +261,16 @@ class UnionGraphClusters {
     [[nodiscard]] std::vector<CutAwareCluster> independent_small_clusters(const int max_leaves) const {
         std::vector<CutAwareCluster> clusters;
         std::vector<char> claimed(leaves_, 0);
+        int total_unclaimed = leaves_;
         std::array<std::vector<int>, 2> unclaimed;
         for (int forest = 0; forest < 2; ++forest) {
             for (const ComponentRange &range : info_[forest].components)
                 unclaimed[forest].push_back(range.end - range.begin);
         }
         const auto try_add = [&](std::vector<int> leaves) {
+            // Several detached clusters may cover all leaves; the residual needs one.
+            if (static_cast<int>(leaves.size()) >= total_unclaimed)
+                return;
             if (std::ranges::any_of(leaves, [&](const int leaf) { return claimed[leaf] != 0; }))
                 return;
             std::optional<CutAwareCluster> cluster = verified_cluster(std::move(leaves));
@@ -282,6 +286,7 @@ class UnionGraphClusters {
                 if (unclaimed[forest][component] - inside < 1)
                     return;
             }
+            total_unclaimed -= static_cast<int>(cluster->leaves.size());
             for (const int leaf : cluster->leaves) {
                 claimed[leaf] = 1;
                 for (int forest = 0; forest < 2; ++forest)
@@ -303,20 +308,17 @@ class UnionGraphClusters {
     // candidates, with the two-leaf unions of single-leaf atoms among size 2.
     template <class Visit>
     void for_each_cluster_leaf_set(Visit &&visit) const {
-        bool tried_pair = false;
-        for (const Candidate &candidate : candidates_) {
-            if (!tried_pair && candidate.size > 2) {
-                tried_pair = true;
-                if (auto pair = best_union_of_single_leaf_atoms(); pair.has_value() && visit(std::move(pair->leaves)))
-                    return;
-            }
-            if (visit(materialize(candidate)))
+        const auto larger = std::ranges::find_if(candidates_, [](const Candidate &candidate) {
+            return candidate.size > 2;
+        });
+        const auto visit_candidate = [&](const Candidate &candidate) { return visit(materialize(candidate)); };
+        if (std::any_of(candidates_.begin(), larger, visit_candidate))
+            return;
+        for (const auto &[a, b] : single_leaf_pairs()) {
+            if (visit(std::vector{a, b}))
                 return;
         }
-        if (!tried_pair) {
-            if (auto pair = best_union_of_single_leaf_atoms())
-                visit(std::move(pair->leaves));
-        }
+        static_cast<void>(std::any_of(larger, candidates_.end(), visit_candidate));
     }
 
     // X = (subtree(outer) - subtree(inner)), or its complement within the DFS
@@ -462,51 +464,68 @@ class UnionGraphClusters {
         };
     }
 
-    // Atoms with one leaf (or all but one) are too small on their own, but a
-    // union of atoms is still a cluster if it removes at most one edge per
-    // forest: a component of U with anything, a first-forest atom with a
-    // second-forest atom, or two atoms of the same cut pair. Two such leaves
-    // give a cluster of size 2.
-    [[nodiscard]] std::optional<CutAwareCluster> best_union_of_single_leaf_atoms() const {
+    // Atoms with one leaf are too small on their own, but a union of atoms is
+    // still a cluster if it removes at most one edge per forest: a component of
+    // U with anything, a first-forest atom with a second-forest atom, or two
+    // atoms of the same cut pair. Two such leaves give a cluster of size 2.
+    // The pairs are disjoint, so that all of them can be reduced at once; cuts
+    // often isolate hundreds of leaves in both forests.
+    [[nodiscard]] std::vector<std::array<int, 2>> single_leaf_pairs() const {
         struct Single {
             int leaf = -1;
             Cut cut = Cut::NONE;
         };
+        // Isolated leaves come first: one may also be a bridge atom, below a
+        // vertex that has lost its other leaves.
+        std::vector<int> isolated;
         std::vector<Single> singles;
+        std::vector<char> used(leaves_, 0);
         for (const Candidate &candidate : single_leaf_atoms_) {
+            if (candidate.cut != Cut::NONE)
+                continue;
+            isolated.push_back(materialize(candidate).front());
+            used[isolated.back()] = 1;
+        }
+        for (const Candidate &candidate : single_leaf_atoms_) {
+            if (candidate.cut == Cut::NONE)
+                continue;
             if (singles.size() >= constants::cut_aware_single_leaf_atom_limit)
                 break;
-            std::vector<int> leaves = materialize(candidate);
-            if (candidate.size == 1) {
-                singles.push_back({.leaf = leaves.front(), .cut = candidate.cut});
-                continue;
-            }
-            std::vector<char> in_set(leaves_, 0);
-            for (const int leaf : leaves)
-                in_set[leaf] = 1;
-            const int missing = static_cast<int>(std::ranges::find(in_set, 0) - in_set.begin());
-            singles.push_back({.leaf = missing, .cut = candidate.cut});
+            const int leaf = materialize(candidate).front();
+            if (!used[leaf])
+                singles.push_back({.leaf = leaf, .cut = candidate.cut});
         }
+
+        std::vector<std::array<int, 2>> pairs;
+        const auto add_pair = [&](const int a, const int b) {
+            used[a] = used[b] = 1;
+            pairs.push_back({a, b});
+        };
+        for (std::size_t i = 0; i + 1 < isolated.size(); i += 2)
+            add_pair(isolated[i], isolated[i + 1]);
+        if (isolated.size() % 2 == 1 && !singles.empty())
+            add_pair(isolated.back(), singles.front().leaf);
+
         const auto compatible = [](const Cut a, const Cut b) {
             // Two cut-pair atoms qualify when they share their pair.
-            return a == Cut::NONE || b == Cut::NONE || (a == Cut::FIRST && b == Cut::SECOND) ||
-                (a == Cut::SECOND && b == Cut::FIRST) || (a == Cut::BOTH && b == Cut::BOTH);
+            return (a == Cut::FIRST && b == Cut::SECOND) || (a == Cut::SECOND && b == Cut::FIRST) ||
+                (a == Cut::BOTH && b == Cut::BOTH);
         };
         for (std::size_t i = 0; i < singles.size(); ++i) {
-            for (std::size_t j = i + 1; j < singles.size(); ++j) {
-                if (singles[i].leaf == singles[j].leaf || !compatible(singles[i].cut, singles[j].cut))
-                    continue;
-                if (auto cluster = verified_cluster({singles[i].leaf, singles[j].leaf}))
-                    return cluster;
+            for (std::size_t j = i + 1; j < singles.size() && !used[singles[i].leaf]; ++j) {
+                const int a = singles[i].leaf;
+                const int b = singles[j].leaf;
+                if (a != b && !used[b] && compatible(singles[i].cut, singles[j].cut) && verified_cluster({a, b}))
+                    add_pair(a, b);
             }
         }
-        return std::nullopt;
+        return pairs;
     }
 
     void add_candidate(const Candidate &candidate) {
         if (candidate.size >= 2 && candidate.size <= leaves_ - 2)
             candidates_.push_back(candidate);
-        else if (leaves_ >= 4 && (candidate.size == 1 || candidate.size == leaves_ - 1))
+        else if (leaves_ >= 4 && candidate.size == 1)
             single_leaf_atoms_.push_back(candidate);
     }
 
@@ -618,6 +637,9 @@ class UnionGraphClusters {
             collect(root_begin, outer_begin);
             collect(inner_begin, inner_end);
             collect(outer_end, root_end);
+        } else if (candidate.inner >= 0) {
+            collect(outer_begin, inner_begin);
+            collect(inner_end, outer_end);
         } else {
             collect(outer_begin, outer_end);
         }

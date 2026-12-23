@@ -190,6 +190,7 @@ core_sources = [
   'src/reductions/cherry_picking.cpp',
   'src/reductions/cluster_reduction.cpp',
   'src/reductions/cut_aware_cluster.cpp',
+  'src/reductions/cut_aware_cluster_search.cpp',
   'src/reductions/five_three_reduction.cpp',
   'src/reductions/orchestrator.cpp',
   'src/reductions/three_two_reduction.cpp',

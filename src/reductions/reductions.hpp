@@ -82,6 +82,7 @@ std::optional<Reduced> try_cluster_reduction(
     SolveContext& context,
     int objective_offset
 );
+// Reduces generalized clusters of two forests, smallest first.
 std::optional<Reduced> try_cut_aware_cluster_reduction(
     const AnnotatedInstance& instance,
     SolveContext& context,

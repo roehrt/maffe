@@ -2,7 +2,7 @@ project(
   'maffe',
   'cpp',
   meson_version: '>= 1.3.0',
-  version: '0.1.1',
+  version: '0.2.0',
   license: 'MIT',
   default_options: ['warning_level=3', 'cpp_std=c++23', 'b_lto=true'],
 )

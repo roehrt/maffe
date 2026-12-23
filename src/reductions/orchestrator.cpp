@@ -609,10 +609,10 @@ std::optional<Clock::time_point> SolveContext::residual_deadline(const Annotated
         constants::residual_deadline_min_fraction,
         constants::residual_deadline_max_fraction
     );
-    const double budget_seconds = std::clamp(
-        remaining_seconds * budget_fraction,
-        constants::residual_deadline_min_seconds,
-        remaining_seconds
+    // Not std::clamp: the remaining time can drop below the minimum budget.
+    const double budget_seconds = std::min(
+        std::max(remaining_seconds * budget_fraction, constants::residual_deadline_min_seconds),
+        std::max(0.0, remaining_seconds)
     );
     return Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(budget_seconds));
 }

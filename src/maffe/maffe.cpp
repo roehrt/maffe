@@ -96,9 +96,9 @@ Tree annotate_tree(const newick::Tree& input, const std::unordered_map<std::stri
     return tree;
 }
 
-class RestrictionBuilder {
+class InducedSubtrees {
 public:
-    explicit RestrictionBuilder(const newick::Tree& source_tree)
+    explicit InducedSubtrees(const newick::Tree& source_tree)
         : source(source_tree), index(parents(source_tree)) {
         for (int node = 0; node < static_cast<int>(source.nodes.size()); ++node) {
             const auto& [children, label] = source.nodes[node];
@@ -107,7 +107,7 @@ public:
         }
     }
 
-    [[nodiscard]] std::string restrict_block(const std::vector<std::string>& leaves) const {
+    [[nodiscard]] std::string newick(const std::vector<std::string>& leaves) const {
         if (leaves.empty())
             throw std::invalid_argument("subtree needs at least one leaf");
 
@@ -259,22 +259,21 @@ std::vector<std::vector<std::string>> solve(const std::vector<std::string>& tree
     return solution;
 }
 
-std::string restrict(const std::vector<std::string>& trees, const std::vector<std::string>& leaves) {
-    const ParsedTrees parsed = parse_trees(trees);
-    return RestrictionBuilder(parsed.trees.front()).restrict_block(leaves);
+std::string induced_subtree(const std::string& tree, const std::vector<std::string>& leaves) {
+    return induced_forest(tree, {leaves}).front();
 }
 
-std::vector<std::string> restrict(
-    const std::vector<std::string>& trees,
+std::vector<std::string> induced_forest(
+    const std::string& tree,
     const std::vector<std::vector<std::string>>& partition
 ) {
-    const ParsedTrees parsed = parse_trees(trees);
-    RestrictionBuilder builder(parsed.trees.front());
-    std::vector<std::string> output;
-    output.reserve(partition.size());
+    const ParsedTrees parsed = parse_trees({tree});
+    const InducedSubtrees subtrees(parsed.trees.front());
+    std::vector<std::string> forest;
+    forest.reserve(partition.size());
     for (const auto& leaves : partition)
-        output.push_back(builder.restrict_block(leaves));
-    return output;
+        forest.push_back(subtrees.newick(leaves));
+    return forest;
 }
 
 } // namespace maffe

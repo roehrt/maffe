@@ -92,6 +92,10 @@ inline constexpr int compact_rectangle_pair_seed_max_degree = 256;
 inline constexpr int compact_rectangle_pair_seed_min_sources = 3;
 inline constexpr int compact_rectangle_pair_seed_candidate_limit = 50'000;
 
+// Unrooted model.
+// Conflicts between blocks take quadratic memory: about 0.5 GB at this limit.
+inline constexpr std::size_t unrooted_block_limit = 65'000;
+
 // Solver orchestration.
 inline constexpr int small_exact_leaves = 10;
 inline constexpr int verbose_residual_solve_leaves = 200;
@@ -107,10 +111,7 @@ inline constexpr int presolve_header_repeat_rounds = 10;
 inline constexpr int small_cluster_leaf_threshold = 50;
 inline constexpr int max_cluster_subinstance_leaves = 200;
 inline constexpr int small_cut_aware_cluster_leaves = 50;
-inline constexpr int sparse_completion_leaf_limit = 512;
-inline constexpr int cut_aware_preferred_seed_side_limit = 512;
-inline constexpr double competition_cut_aware_search_seconds = 60.0;
-inline constexpr int competition_cut_aware_budget_check_interval = 256;
+inline constexpr std::size_t cut_aware_single_leaf_atom_limit = 64;
 inline constexpr int timeout_check_interval = 64;
 
 } // namespace maffe::constants

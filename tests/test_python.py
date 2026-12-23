@@ -25,27 +25,52 @@ class PythonBindingsTest(unittest.TestCase):
         trees = [self.first, self.second]
         partition = maffe.solve(trees)
         self.assert_partition(partition, 3)
-        forest = maffe.restrict_solution(trees, partition)
+        forest = maffe.induced_forest(trees[0], partition)
         self.assertEqual(len(forest), len(partition))
         self.assertTrue(all(tree.endswith(";") for tree in forest))
 
     def test_unrooted_identical(self):
-        self.assert_partition(maffe.solve_unrooted([self.first, self.first]), 1)
+        self.assert_partition(maffe.solve([self.first, self.first], rooted=False), 1)
 
     def test_unrooted_disagreement(self):
-        self.assert_partition(maffe.solve_unrooted([self.first, self.second]), 2)
+        self.assert_partition(maffe.solve([self.first, self.second], rooted=False), 2)
+        self.assert_partition(maffe.solve(["(a,b,(c,d));", "(a,c,(b,d));"], rooted=False), 2)
+
+    def test_unrooted_rejects_approximation(self):
+        for options in ({"approx_factor": 1.5}, {"approx_offset": 1}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                maffe.solve([self.first, self.second], rooted=False, **options)
 
     def test_distance(self):
         self.assertEqual(maffe.rspr_dist(self.first, self.first), 0)
         self.assertEqual(maffe.rspr_dist("((a,b),c);", "((a,c),b);"), 1)
+        self.assertEqual(maffe.tbr_dist(self.first, self.first), 0)
+        self.assertEqual(maffe.tbr_dist(self.first, self.second), 1)
 
     def test_restriction(self):
-        self.assertEqual(maffe.restrict_tree([self.first], ["a", "b"]), "(a,b);")
-        self.assertEqual(maffe.restrict_tree([self.first], ["c"]), "c;")
-        self.assertEqual(
-            maffe.restrict_solution([self.first], [["a", "b"], ["c", "d"]]),
-            ["(a,b);", "(c,d);"],
-        )
+        for rooted in (True, False):
+            with self.subTest(rooted=rooted):
+                self.assertEqual(maffe.induced_subtree(self.first, ["a", "b"], rooted=rooted), "(a,b);")
+                self.assertEqual(maffe.induced_subtree(self.first, ["c"], rooted=rooted), "c;")
+                self.assertEqual(
+                    maffe.induced_forest(self.first, [["a", "b"], ["c", "d"]], rooted=rooted),
+                    ["(a,b);", "(c,d);"],
+                )
+        self.assertEqual(maffe.induced_subtree(self.first, list("abcd")), "((a,b),(c,d));")
+        tree = "(a,b,(c,(d,e)));"
+        self.assertEqual(maffe.induced_subtree(tree, list("abcde"), rooted=False), tree)
+        self.assertEqual(maffe.induced_subtree(tree, list("acd"), rooted=False), "(a,c,d);")
+        with self.assertRaises(ValueError):
+            maffe.induced_subtree(tree, ["a"])
+
+    def test_deprecated_names(self):
+        trees = [self.first, self.second]
+        with self.assertWarns(DeprecationWarning):
+            self.assert_partition(maffe.solve_unrooted(trees), 2)
+        with self.assertWarns(DeprecationWarning):
+            self.assertEqual(maffe.restrict_tree(trees, ["a", "b"]), "(a,b);")
+        with self.assertWarns(DeprecationWarning):
+            self.assertEqual(maffe.restrict_solution(trees, [["a", "b"], ["c"]]), ["(a,b);", "c;"])
 
     def test_log_levels(self):
         for level in (0, "quiet", maffe.LogLevel.QUIET):
@@ -60,9 +85,11 @@ class PythonBindingsTest(unittest.TestCase):
             with self.subTest(trees=trees), self.assertRaises(ValueError):
                 maffe.solve(trees)
         with self.assertRaises(ValueError):
-            maffe.solve_unrooted([self.first])
-        with self.assertRaises(ValueError):
-            maffe.restrict_tree([self.first], ["unknown"])
+            maffe.solve([self.first], rooted=False)
+        for rooted in (True, False):
+            for leaves in ([], ["unknown"]):
+                with self.subTest(rooted=rooted, leaves=leaves), self.assertRaises(ValueError):
+                    maffe.induced_subtree(self.first, leaves, rooted=rooted)
 
 
 if __name__ == "__main__":

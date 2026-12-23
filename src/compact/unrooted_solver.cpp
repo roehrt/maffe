@@ -4,15 +4,23 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <cstdint>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <iterator>
 #include <map>
+#include <memory>
+#include <optional>
 #include <set>
 #include <stdexcept>
-#include <tuple>
+#include <string>
 #include <utility>
+#include <vector>
 
+#include "compact/unrooted_blocks.hpp"
+#include "compact/unrooted_model.hpp"
+#include "compact/unrooted_presolve.hpp"
 #include "newick/newick.hpp"
 #include "scip/cons_linear.h"
 #include "scip/scip.h"
@@ -21,35 +29,16 @@
 #include "util/log.hpp"
 #include "util/scip_error_log.hpp"
 #include "util/scip_utils.hpp"
+#include "util/union_find.hpp"
 
 #if MAFFE_HAVE_GUROBI
 #include "gurobi_c.h"
 #endif
-#include "util/union_find.hpp"
 
 namespace maffe::experimental {
 namespace {
 
-using Graph = std::vector<std::vector<int>>;
-using Clock = std::chrono::steady_clock;
-struct TimedOut {};
-
-struct Budget {
-    std::optional<Clock::time_point> deadline;
-    void check() const {
-        if (deadline && Clock::now() >= *deadline)
-            throw TimedOut{};
-    }
-};
-
-struct Instance {
-    std::vector<std::string> labels;
-    std::vector<Graph> trees;
-};
-
 Instance parse(const std::vector<std::string> &input) {
-    if (input.size() < 2)
-        throw std::invalid_argument("unrooted mode requires at least two trees");
     Instance result;
     std::map<std::string, int> labels;
     for (const auto &text : input) {
@@ -98,191 +87,27 @@ Instance parse(const std::vector<std::string> &input) {
     return result;
 }
 
-// All-pairs first steps and LCAs under an arbitrary indexing root. Neither the
-// median nor a connection's path depends on this indexing root.
-struct TreeIndex {
-    std::vector<std::vector<int>> next, lca;
-    std::vector<int> depth;
-    TreeIndex(const Graph &graph, const Budget &budget)
-        : next(graph.size(), std::vector<int>(graph.size())), lca(next), depth(graph.size()) {
-        std::vector<std::pair<int, int>> stack{{0, -1}};
-        while (!stack.empty()) {
-            const auto [v, p] = stack.back();
-            stack.pop_back();
-            for (int w : graph[v])
-                if (w != p) {
-                    depth[w] = depth[v] + 1;
-                    stack.emplace_back(w, v);
-                }
-        }
-        for (int s = 0; s < static_cast<int>(graph.size()); ++s) {
-            budget.check();
-            std::vector<std::array<int, 4>> todo{{s, -1, s, s}};
-            while (!todo.empty()) {
-                const auto [v, p, first, top] = todo.back();
-                todo.pop_back();
-                next[s][v] = first;
-                lca[s][v] = top;
-                for (int w : graph[v])
-                    if (w != p)
-                        todo.push_back({w, v, v == s ? w : first, depth[w] < depth[top] ? w : top});
-            }
-        }
-    }
-    int median(int a, int b, int c) const {
-        int m = lca[a][b];
-        for (int v : {lca[a][c], lca[b][c]})
-            if (depth[v] > depth[m])
-                m = v;
-        return m;
-    }
-};
+using scip_utils::check;
 
-struct State {
-    std::vector<int> vertex;
-    std::array<std::vector<int>, 3> ports;
-    auto operator<=>(const State &) const = default;
-};
-
-struct Model {
-    int leaves;
-    std::vector<TreeIndex> trees;
-    std::vector<State> states;
-    std::set<std::pair<int, int>> edges;
-    int vertex(int s, int i) const { return s < leaves ? s : states[s - leaves].vertex[i]; }
-    int port(int s, int t) const {
-        const auto &state = states.at(s - leaves);
-        for (int p = 0; p < 3; ++p) {
-            bool matches = true;
-            for (int i = 0; i < static_cast<int>(trees.size()); ++i)
-                matches &= state.ports[p][i] == trees[i].next[vertex(s, i)][vertex(t, i)];
-            if (matches)
-                return p;
-        }
-        throw std::logic_error("unrooted connection has inconsistent ports");
-    }
-};
-
-Model build(const Instance &instance, const Budget &budget) {
-    const int n = static_cast<int>(instance.labels.size());
-    Model model{.leaves = n, .trees = {}, .states = {}, .edges = {}};
-    // Root canonically at leaf zero. Intern unordered pairs of child shapes,
-    // with disjoint IDs for leaves and branches, to identify repeated unrooted
-    // topologies independently of Newick rooting and internal vertex numbers.
-    std::map<std::pair<int, int>, int> branches;
-    std::set<int> seen;
-    for (const auto &tree : instance.trees) {
-        const auto shape = [&](this auto &&self, int v, int parent) -> int {
-            budget.check();
-            if (v < n)
-                return v;
-            std::array<int, 2> children;
-            int j = 0;
-            for (int w : tree[v])
-                if (w != parent)
-                    children[j++] = self(w, v);
-            std::ranges::sort(children);
-            return branches.emplace(std::pair{children[0], children[1]},
-                                    n + static_cast<int>(branches.size())).first->second;
-        };
-        const int root = tree[0].empty() ? 0 : shape(tree[0].front(), 0);
-        if (seen.insert(root).second)
-            model.trees.emplace_back(tree, budget);
-    }
-    std::map<State, int> states;
-    // Colexicographic rank: C(c,3) + C(b,2) + a for a < b < c.
-    // Store exactly one state ID per triple, without ordered-map nodes.
-    std::vector<std::size_t> pairs(n + 1), offsets(n + 1);
-    for (int c = 1; c <= n; ++c) {
-        pairs[c] = pairs[c - 1] + c - 1;
-        offsets[c] = offsets[c - 1] + pairs[c - 1];
-    }
-    std::vector<int> triples(offsets[n]);
-    const auto state_for = [&](int a, int b, int c) -> int& {
-        return triples[offsets[c] + pairs[b] + a];
-    };
-    const auto connect = [&](int s, int t) { model.edges.emplace(std::min(s, t), std::max(s, t)); };
-    for (int a = 0; a < n; ++a) {
-        budget.check();
-        for (int b = a + 1; b < n; ++b) {
-            connect(a, b);
-            for (int c = b + 1; c < n; ++c) {
-                State state;
-                for (const auto &tree : model.trees) {
-                    const int m = tree.median(a, b, c);
-                    state.vertex.push_back(m);
-                    state.ports[0].push_back(tree.next[m][a]);
-                    state.ports[1].push_back(tree.next[m][b]);
-                    state.ports[2].push_back(tree.next[m][c]);
-                }
-                std::ranges::sort(state.ports);
-                auto [it, inserted] = states.emplace(state, n + static_cast<int>(model.states.size()));
-                if (inserted)
-                    model.states.push_back(std::move(state));
-                const int s = it->second;
-                state_for(a, b, c) = s;
-                for (int v : {a, b, c})
-                    connect(s, v);
-            }
-        }
-    }
-    // Every suppressed internal edge has two witnessing leaves on each side.
-    // For a shared split ab|cd, states abc and abd coincide, as do acd and
-    // bcd. Conversely, equal states for two overlapping triples put their
-    // differing leaves in the same port in every tree, proving that split.
-    for (int a = 0; a < n; ++a) {
-        for (int b = a + 1; b < n; ++b) {
-            budget.check();
-            for (int c = b + 1; c < n; ++c) {
-                const int abc = state_for(a, b, c);
-                for (int d = c + 1; d < n; ++d) {
-                    const int abd = state_for(a, b, d);
-                    const int acd = state_for(a, c, d);
-                    const int bcd = state_for(b, c, d);
-                    if (abc == abd)
-                        connect(abc, acd);
-                    else if (abc == acd || abc == bcd)
-                        connect(abc, abd);
-                }
-            }
-        }
-    }
-    return model;
-}
-
-void check(SCIP_RETCODE code) {
-    if (code != SCIP_OKAY)
-        throw std::runtime_error("experimental unrooted SCIP call failed");
-}
-
+// Both backends expose the same interface: binary or [0,1] continuous
+// variables, linear rows, an all-singleton start, and the best solution.
 struct Scip {
     using Var = SCIP_VAR *;
     using Row = SCIP_CONS *;
-    SCIP *ptr = nullptr;
+    scip_utils::Ptr owner = scip_utils::create();
+    SCIP *ptr = owner.get();
     static SCIP_DECL_MESSAGEWARNING(warning) {
         scip_error_log::ignore_unused(messagehdlr, file);
         scip_error_log::log_prefixed_lines("unrooted-scip: ", msg);
     }
     Scip(int leaves, const UnrootedOptions &options) {
-        check(SCIPcreate(&ptr));
-        try {
-            scip_utils::install_message_handler(ptr, logging::enabled(options.log_level), warning);
-            check(SCIPincludeDefaultPlugins(ptr));
-            check(SCIPsetBoolParam(ptr, "misc/catchctrlc", FALSE));
-            if (logging::enabled(options.log_level, LogLevel::VERBOSE))
-                check(SCIPsetIntParam(ptr, "display/freq", constants::scip_verbose_display_frequency));
-            check(SCIPcreateProbBasic(ptr, "experimental-unrooted-three-port"));
-            check(SCIPaddOrigObjoffset(ptr, leaves));
-        } catch (...) {
-            (void)SCIPfree(&ptr);
-            throw;
-        }
-    }
-    Scip(const Scip &) = delete;
-    Scip &operator=(const Scip &) = delete;
-    ~Scip() {
-        if (ptr)
-            (void)SCIPfree(&ptr);
+        scip_utils::install_message_handler(ptr, logging::enabled(options.log_level), warning);
+        check(SCIPincludeDefaultPlugins(ptr));
+        check(SCIPsetBoolParam(ptr, "misc/catchctrlc", FALSE));
+        if (logging::enabled(options.log_level, LogLevel::VERBOSE))
+            check(SCIPsetIntParam(ptr, "display/freq", constants::scip_verbose_display_frequency));
+        check(SCIPcreateProbBasic(ptr, "experimental-unrooted-three-port"));
+        check(SCIPaddOrigObjoffset(ptr, leaves));
     }
     double infinity() const { return SCIPinfinity(ptr); }
     Var variable(const std::string &name, double cost, bool binary = true) {
@@ -310,8 +135,8 @@ struct Scip {
         SCIP_Bool stored = FALSE;
         check(SCIPaddSolFree(ptr, &seed, &stored));
         budget.check();
-        if (budget.deadline)
-            check(SCIPsetRealParam(ptr, "limits/time", std::max(0.0, std::chrono::duration<double>(*budget.deadline - Clock::now()).count())));
+        if (const auto remaining = budget.remaining_seconds())
+            check(SCIPsetRealParam(ptr, "limits/time", *remaining));
         check(SCIPsolve(ptr));
     }
     bool optimal() const { return SCIPgetStatus(ptr) == SCIP_STATUS_OPTIMAL; }
@@ -331,17 +156,22 @@ struct Gurobi {
         std::vector<int> indices;
         std::vector<double> values;
     };
-    GRBenv *env = nullptr;
-    GRBmodel *model = nullptr;
+    struct Deleter {
+        void operator()(GRBenv *env) const noexcept { GRBfreeenv(env); }
+        void operator()(GRBmodel *model) const noexcept { GRBfreemodel(model); }
+    };
+    std::unique_ptr<GRBenv, Deleter> env; // Must outlive the model.
+    std::unique_ptr<GRBmodel, Deleter> model;
     std::vector<LinearRow> rows;
     std::vector<double> solution;
     int variables = 0, status = 0;
     double dual = 1, primal = 0;
+    bool found_solution = false;
     LogLevel log_level;
     void check_grb(int code) const {
         if (code != 0)
             throw std::runtime_error("unrooted Gurobi error " + std::to_string(code) + ": " +
-                                     (env ? GRBgeterrormsg(env) : "environment creation failed"));
+                                     (env ? GRBgeterrormsg(env.get()) : "environment creation failed"));
     }
     static int callback(GRBmodel *, void *data, int where, void *user) {
         const auto &solver = *static_cast<Gurobi *>(user);
@@ -353,33 +183,25 @@ struct Gurobi {
         return 0;
     }
     Gurobi(int leaves, const UnrootedOptions &options) : log_level(options.log_level) {
-        try {
-            check_grb(GRBemptyenv(&env));
-            check_grb(GRBsetintparam(env, GRB_INT_PAR_OUTPUTFLAG, logging::enabled(log_level) ? 1 : 0));
-            check_grb(GRBsetintparam(env, GRB_INT_PAR_LOGTOCONSOLE, 0));
-            check_grb(GRBstartenv(env));
-            check_grb(GRBnewmodel(env, &model, "experimental-unrooted-three-port", 0, nullptr, nullptr, nullptr, nullptr, nullptr));
-            check_grb(GRBsetdblattr(model, GRB_DBL_ATTR_OBJCON, leaves));
-            check_grb(GRBsetcallbackfunc(model, callback, this));
-        } catch (...) {
-            if (model)
-                GRBfreemodel(model);
-            if (env)
-                GRBfreeenv(env);
-            throw;
-        }
+        GRBenv *new_env = nullptr;
+        const int env_status = GRBemptyenv(&new_env);
+        env.reset(new_env);
+        check_grb(env_status);
+        check_grb(GRBsetintparam(env.get(), GRB_INT_PAR_OUTPUTFLAG, logging::enabled(log_level) ? 1 : 0));
+        check_grb(GRBsetintparam(env.get(), GRB_INT_PAR_LOGTOCONSOLE, 0));
+        check_grb(GRBstartenv(env.get()));
+        GRBmodel *new_model = nullptr;
+        const int model_status = GRBnewmodel(env.get(), &new_model, "experimental-unrooted-three-port", 0, nullptr, nullptr, nullptr, nullptr, nullptr);
+        model.reset(new_model);
+        check_grb(model_status);
+        check_grb(GRBsetdblattr(model.get(), GRB_DBL_ATTR_OBJCON, leaves));
+        check_grb(GRBsetcallbackfunc(model.get(), callback, this));
     }
-    Gurobi(const Gurobi &) = delete;
+    Gurobi(const Gurobi &) = delete; // The callback holds this address.
     Gurobi &operator=(const Gurobi &) = delete;
-    ~Gurobi() {
-        if (model)
-            GRBfreemodel(model);
-        if (env)
-            GRBfreeenv(env);
-    }
     double infinity() const { return GRB_INFINITY; }
     Var variable(const std::string &name, double cost, bool binary = true) {
-        check_grb(GRBaddvar(model, 0, nullptr, nullptr, cost, 0, 1, binary ? GRB_BINARY : GRB_CONTINUOUS, name.c_str()));
+        check_grb(GRBaddvar(model.get(), 0, nullptr, nullptr, cost, 0, 1, binary ? GRB_BINARY : GRB_CONTINUOUS, name.c_str()));
         return variables++;
     }
     Row row(const std::string &name, double lower, double upper) {
@@ -391,36 +213,34 @@ struct Gurobi {
         rows[row].values.push_back(value);
     }
     void optimize(const Budget &budget) {
-        check_grb(GRBupdatemodel(model));
+        check_grb(GRBupdatemodel(model.get()));
         for (auto &row : rows) {
             budget.check();
             const bool equality = row.lower == row.upper;
-            check_grb(GRBaddconstr(model, static_cast<int>(row.indices.size()), row.indices.data(), row.values.data(),
+            check_grb(GRBaddconstr(model.get(), static_cast<int>(row.indices.size()), row.indices.data(), row.values.data(),
                                    equality ? GRB_EQUAL : GRB_LESS_EQUAL, row.upper, row.name.c_str()));
         }
         rows.clear();
         if (variables > 0) {
             std::vector<double> start(variables, 0);
-            check_grb(GRBsetdblattrarray(model, GRB_DBL_ATTR_START, 0, variables, start.data()));
+            check_grb(GRBsetdblattrarray(model.get(), GRB_DBL_ATTR_START, 0, variables, start.data()));
         }
         budget.check();
-        if (budget.deadline)
-            check_grb(GRBsetdblparam(GRBgetenv(model), GRB_DBL_PAR_TIMELIMIT,
-                                     std::max(0.0, std::chrono::duration<double>(*budget.deadline - Clock::now()).count())));
-        check_grb(GRBoptimize(model));
-        check_grb(GRBgetintattr(model, GRB_INT_ATTR_STATUS, &status));
+        if (const auto remaining = budget.remaining_seconds())
+            check_grb(GRBsetdblparam(GRBgetenv(model.get()), GRB_DBL_PAR_TIMELIMIT, *remaining));
+        check_grb(GRBoptimize(model.get()));
+        check_grb(GRBgetintattr(model.get(), GRB_INT_ATTR_STATUS, &status));
         int count = 0;
-        check_grb(GRBgetintattr(model, GRB_INT_ATTR_SOLCOUNT, &count));
-        check_grb(GRBgetdblattr(model, GRB_DBL_ATTR_OBJBOUND, &dual));
+        check_grb(GRBgetintattr(model.get(), GRB_INT_ATTR_SOLCOUNT, &count));
+        check_grb(GRBgetdblattr(model.get(), GRB_DBL_ATTR_OBJBOUND, &dual));
         if (count > 0) {
             solution.resize(variables);
-            check_grb(GRBgetdblattr(model, GRB_DBL_ATTR_OBJVAL, &primal));
+            check_grb(GRBgetdblattr(model.get(), GRB_DBL_ATTR_OBJVAL, &primal));
             if (variables > 0)
-                check_grb(GRBgetdblattrarray(model, GRB_DBL_ATTR_X, 0, variables, solution.data()));
+                check_grb(GRBgetdblattrarray(model.get(), GRB_DBL_ATTR_X, 0, variables, solution.data()));
             found_solution = true;
         }
     }
-    bool found_solution = false;
     bool optimal() const { return status == GRB_OPTIMAL; }
     bool has_solution() const { return found_solution; }
     double bound() const { return dual; }
@@ -432,7 +252,7 @@ using Solver = Gurobi;
 using Solver = Scip;
 #endif
 
-using SparseRow = std::vector<std::pair<int, int>>;
+using SparseRow = std::vector<std::pair<int, int>>; // Sorted (variable, coefficient) pairs.
 
 template <class Emit>
 void difference(const SparseRow &a, const SparseRow &b, Emit emit) {
@@ -453,32 +273,38 @@ void difference(const SparseRow &a, const SparseRow &b, Emit emit) {
     }
 }
 
-// Each load equals an original capacity expression. Differences cancel shared
-// coefficients; [0,1] load bounds retain the original capacities exactly.
-template <class Backend>
-void encode_capacities(const std::set<std::vector<int>> &capacities, Backend &solver,
-                       const std::vector<typename Backend::Var> &variables, const Budget &budget) {
-    std::vector<SparseRow> rows;
+SparseRow count_terms(const std::vector<int> &sorted_support) {
+    SparseRow row;
+    for (int j : sorted_support) {
+        if (!row.empty() && row.back().first == j)
+            ++row.back().second;
+        else
+            row.emplace_back(j, 1);
+    }
+    return row;
+}
+
+// A row with a parent is written as its difference to the parent's load. Rows
+// that are parents themselves need a load variable.
+struct LoadForest {
+    std::vector<int> parent;
+    std::vector<bool> has_load;
+};
+
+LoadForest plan_loads(const std::vector<SparseRow> &rows, std::size_t variables, const Budget &budget) {
+    const int count = static_cast<int>(rows.size());
+    LoadForest direct{std::vector<int>(count, -1), std::vector<bool>(count)};
+    if (count == 0)
+        return direct;
     std::size_t terms = 0;
     bool binary_coefficients = true;
-    for (const auto &support : capacities) {
-        SparseRow row;
-        for (int j : support) {
-            if (!row.empty() && row.back().first == j) {
-                ++row.back().second;
-                binary_coefficients = false;
-            } else
-                row.emplace_back(j, 1);
-        }
+    for (const auto &row : rows) {
         terms += row.size();
-        rows.push_back(std::move(row));
+        binary_coefficients &= std::ranges::all_of(row, [](const auto &term) { return term.second == 1; });
     }
-    const int count = static_cast<int>(rows.size());
-    if (count == 0)
-        return;
     // Dense binary rows admit cheap XOR/popcount distances. Keep this scratch
     // storage proportional to the sparse input; otherwise merge sparse rows.
-    const std::size_t words = (variables.size() + 63) / 64;
+    const std::size_t words = (variables + 63) / 64;
     std::vector<std::vector<std::uint64_t>> bits;
     if (binary_coefficients && words <= terms / rows.size()) {
         bits.assign(count, std::vector<std::uint64_t>(words));
@@ -488,10 +314,11 @@ void encode_capacities(const std::set<std::vector<int>> &capacities, Backend &so
     }
     // Prim's algorithm with an implicit empty root. Connecting to the root
     // emits the original row; other edges cost the difference plus two loads.
-    std::vector<int> parent(count, -1), cost;
+    LoadForest forest = direct;
+    std::vector<int> cost;
     for (const auto &row : rows)
         cost.push_back(static_cast<int>(row.size()));
-    std::vector<bool> done(count), used(count);
+    std::vector<bool> done(count);
     for (int step = 0; step < count; ++step) {
         budget.check();
         int v = -1;
@@ -510,149 +337,188 @@ void encode_capacities(const std::set<std::vector<int>> &capacities, Backend &so
                     distance += std::popcount(bits[v][j] ^ bits[w][j]);
             if (distance < cost[w]) {
                 cost[w] = distance;
-                parent[w] = v;
+                forest.parent[w] = v;
             }
         }
     }
-    for (int p : parent)
+    for (int p : forest.parent)
         if (p >= 0)
-            used[p] = true;
+            forest.has_load[p] = true;
+    // Each cost counts the row's own load, which only parents have.
     std::size_t sparse_terms = 0;
     for (int r = 0; r < count; ++r)
-        sparse_terms += cost[r] + static_cast<int>(used[r]) - static_cast<int>(parent[r] >= 0);
+        sparse_terms += cost[r] + static_cast<int>(forest.has_load[r]) - static_cast<int>(forest.parent[r] >= 0);
     // Extra loads can slow presolve on small gains. Use the extended form only
     // when it removes at least two thirds of the capacity coefficients.
-    if (sparse_terms > terms / 3) {
-        std::ranges::fill(parent, -1);
-        std::fill(used.begin(), used.end(), false);
-    }
+    return sparse_terms > terms / 3 ? direct : forest;
+}
+
+// Each load equals an original capacity expression. Differences cancel shared
+// coefficients; [0,1] load bounds retain the original capacities exactly.
+template <class Backend>
+void encode_capacities(const std::vector<SparseRow> &rows, Backend &solver,
+                       const std::vector<typename Backend::Var> &variables, const Budget &budget) {
+    const auto [parent, has_load] = plan_loads(rows, variables.size(), budget);
+    const int count = static_cast<int>(rows.size());
     std::vector<typename Backend::Var> loads(count);
     for (int r = 0; r < count; ++r)
-        if (used[r])
+        if (has_load[r])
             loads[r] = solver.variable("load_" + std::to_string(r), 0, false);
     const SparseRow empty;
     for (int r = 0; r < count; ++r) {
         budget.check();
         // Leaves need no load variable: retain their capacity as an inequality.
-        const auto row = solver.row("capacity_" + std::to_string(r), used[r] ? 0 : -solver.infinity(), used[r] ? 0 : 1);
+        const auto row = solver.row("capacity_" + std::to_string(r), has_load[r] ? 0 : -solver.infinity(), has_load[r] ? 0 : 1);
         difference(rows[r], parent[r] < 0 ? empty : rows[parent[r]],
                    [&](int j, int value) { solver.coefficient(row, variables[j], value); });
         if (parent[r] >= 0)
             solver.coefficient(row, loads[parent[r]], 1);
-        if (used[r])
+        if (has_load[r])
             solver.coefficient(row, loads[r], -1);
     }
 }
 
-// Keep connection indices stable for reconstruction. An activation whose port
-// has just one connection is exactly that connection, including fractionally.
-template <class Backend>
-std::vector<typename Backend::Var> encode(const Model &model, Backend &solver, const Budget &budget) {
+// Connections incident to each port of each state.
+using Ports = std::vector<std::array<std::vector<int>, 3>>;
+
+Ports incident_connections(const Model &model, const Budget &budget) {
     const int n = model.leaves;
-    std::vector<std::array<std::vector<int>, 3>> ports(model.states.size());
-    int e = 0;
-    for (const auto &[s, t] : model.edges) {
+    Ports ports(model.states.size());
+    for (int e = 0; e < static_cast<int>(model.edges.size()); ++e) {
         budget.check();
+        const auto [s, t] = model.edges[e];
         if (s >= n)
             ports[s - n][model.port(s, t)].push_back(e);
         if (t >= n)
             ports[t - n][model.port(t, s)].push_back(e);
-        ++e;
     }
-    // Singleton ports at the same state carry exactly the same flow. Merge
-    // their connections transitively before creating any solver variables.
-    UnionFind equivalent(static_cast<int>(model.edges.size()));
-    for (const auto &state_ports : ports) {
-        int first = -1;
-        for (const auto &port : state_ports)
-            if (port.size() == 1) {
-                if (first < 0)
-                    first = port.front();
-                else
-                    equivalent.join(first, port.front());
-            }
-    }
-    std::vector<int> group(model.edges.size()), ids(model.edges.size(), -1);
-    std::vector<double> costs;
-    for (int j = 0; j < static_cast<int>(group.size()); ++j) {
-        const int leader = equivalent.find(j);
-        if (ids[leader] < 0) {
-            ids[leader] = static_cast<int>(costs.size());
-            costs.push_back(0);
-        }
-        group[j] = ids[leader];
-        --costs[group[j]];
-    }
-    std::vector<int> activation(model.states.size(), -1);
-    for (int s = 0; s < static_cast<int>(ports.size()); ++s)
+    return ports;
+}
+
+// Maps connections and state activations to merged solver columns. Columns
+// that carry connections come first, followed by the remaining activations.
+struct Columns {
+    std::vector<int> connection, activation;
+    std::vector<double> connection_costs;
+    int count = 0;
+};
+
+// An activation whose port has just one connection is exactly that connection,
+// including fractionally. Hence all singleton ports of a state carry the same
+// flow: merge their connections transitively, and the activation with them.
+Columns merge_columns(const Ports &ports, int connections) {
+    UnionFind equivalent(connections);
+    std::vector<int> single(ports.size(), -1); // Some connection equal to the activation.
+    for (std::size_t s = 0; s < ports.size(); ++s)
         for (const auto &port : ports[s])
             if (port.size() == 1) {
-                activation[s] = group[port.front()];
-                ++costs[activation[s]];
-                break;
+                if (single[s] < 0)
+                    single[s] = port.front();
+                else
+                    equivalent.join(single[s], port.front());
             }
-    std::vector<typename Backend::Var> variables;
-    for (int j = 0; j < static_cast<int>(costs.size()); ++j) {
-        budget.check();
-        variables.push_back(solver.variable("connection_" + std::to_string(j), costs[j]));
-    }
-    std::set<std::vector<std::pair<int, int>>> balances;
-    for (int s = 0; s < static_cast<int>(ports.size()); ++s) {
-        budget.check();
-        if (activation[s] < 0) {
-            activation[s] = static_cast<int>(variables.size());
-            variables.push_back(solver.variable("state_" + std::to_string(s), 1));
+    Columns columns;
+    std::vector<int> ids(connections, -1);
+    for (int e = 0; e < connections; ++e) {
+        int &id = ids[equivalent.find(e)];
+        if (id < 0) {
+            id = columns.count++;
+            columns.connection_costs.push_back(0);
         }
+        columns.connection.push_back(id);
+        --columns.connection_costs[id];
+    }
+    for (int e : single) {
+        if (e < 0) {
+            columns.activation.push_back(columns.count++);
+        } else {
+            columns.activation.push_back(columns.connection[e]);
+            ++columns.connection_costs[columns.activation.back()];
+        }
+    }
+    return columns;
+}
+
+// Impose that every port of a state carries its activation, omitting rows that
+// vanish or repeat after merging.
+template <class Backend>
+void encode_balances(const Ports &ports, const Columns &columns, Backend &solver,
+                     const std::vector<typename Backend::Var> &variables, const Budget &budget) {
+    std::set<SparseRow> balances;
+    for (std::size_t s = 0; s < ports.size(); ++s) {
+        budget.check();
         for (int p = 0; p < 3; ++p) {
-            std::map<int, int> terms{{activation[s], -1}};
-            for (int j : ports[s][p])
-                ++terms[group[j]];
-            std::vector<std::pair<int, int>> key;
+            std::map<int, int> terms{{columns.activation[s], -1}};
+            for (int e : ports[s][p])
+                ++terms[columns.connection[e]];
+            SparseRow balance;
             for (const auto &[j, value] : terms)
                 if (value != 0)
-                    key.emplace_back(j, value);
-            if (key.empty())
+                    balance.emplace_back(j, value);
+            if (balance.empty())
                 continue;
-            if (key.front().second < 0)
-                for (auto &[_, value] : key)
+            if (balance.front().second < 0)
+                for (auto &[_, value] : balance)
                     value = -value;
-            if (!balances.insert(key).second)
+            if (!balances.insert(balance).second)
                 continue;
-            auto row = solver.row("port_" + std::to_string(s) + "_" + std::to_string(p), 0, 0);
-            for (const auto &[j, value] : key)
+            const auto row = solver.row("port_" + std::to_string(s) + "_" + std::to_string(p), 0, 0);
+            for (const auto &[j, value] : balance)
                 solver.coefficient(row, variables[j], value);
         }
     }
-    // Leaf capacity is implied by its adjacent internal vertex and the port
-    // balances. For n <= 2 the single possible connection's bound suffices.
-    // Construct one tree at a time and retain only distinct internal rows.
-    std::set<std::vector<int>> capacities;
+}
+
+// Leaf capacity is implied by its adjacent internal vertex and the port
+// balances. For n <= 2 the single possible connection's bound suffices.
+// Construct one tree at a time and retain only distinct internal rows.
+std::vector<SparseRow> capacity_rows(const Model &model, const Columns &columns, const Budget &budget) {
+    std::set<std::vector<int>> supports;
     for (int i = 0; i < static_cast<int>(model.trees.size()); ++i) {
         budget.check();
-        std::vector<std::vector<int>> rows(model.trees[i].next.size());
-        for (int s = 0; s < static_cast<int>(model.states.size()); ++s)
-            rows[model.states[s].vertex[i]].push_back(activation[s]);
-        int j = 0;
-        for (const auto &[s, t] : model.edges) {
+        const auto &next = model.trees[i].next;
+        std::vector<std::vector<int>> usage(next.size());
+        for (std::size_t s = 0; s < model.states.size(); ++s)
+            usage[model.states[s].vertex[i]].push_back(columns.activation[s]);
+        for (std::size_t e = 0; e < model.edges.size(); ++e) {
             budget.check();
+            const auto [s, t] = model.edges[e];
             const int a = model.vertex(s, i), b = model.vertex(t, i);
-            for (int v = model.trees[i].next[a][b]; v != b; v = model.trees[i].next[v][b])
-                rows[v].push_back(group[j]);
-            ++j;
+            for (int v = next[a][b]; v != b; v = next[v][b])
+                usage[v].push_back(columns.connection[e]);
         }
-        for (int v = n; v < static_cast<int>(rows.size()); ++v) {
+        for (std::size_t v = model.leaves; v < usage.size(); ++v) {
             budget.check();
-            auto &indices = rows[v];
-            std::ranges::sort(indices);
-            if (indices.empty())
-                continue;
-            capacities.insert(std::move(indices));
+            std::ranges::sort(usage[v]);
+            if (!usage[v].empty())
+                supports.insert(std::move(usage[v]));
         }
     }
-    encode_capacities(capacities, solver, variables, budget);
+    std::vector<SparseRow> rows;
+    for (const auto &support : supports)
+        rows.push_back(count_terms(support));
+    return rows;
+}
+
+// Returns the solver variable of every connection, for reconstruction.
+template <class Backend>
+std::vector<typename Backend::Var> encode(const Model &model, Backend &solver, const Budget &budget) {
+    const Ports ports = incident_connections(model, budget);
+    const Columns columns = merge_columns(ports, static_cast<int>(model.edges.size()));
+    std::vector<typename Backend::Var> variables;
+    for (double cost : columns.connection_costs) {
+        budget.check();
+        variables.push_back(solver.variable("connection_" + std::to_string(variables.size()), cost));
+    }
+    for (std::size_t s = 0; s < ports.size(); ++s) {
+        budget.check();
+        if (columns.activation[s] == static_cast<int>(variables.size()))
+            variables.push_back(solver.variable("state_" + std::to_string(s), 1));
+    }
+    encode_balances(ports, columns, solver, variables, budget);
+    encode_capacities(capacity_rows(model, columns, budget), solver, variables, budget);
     std::vector<typename Backend::Var> connections;
-    connections.reserve(group.size());
-    for (int j : group)
+    for (int j : columns.connection)
         connections.push_back(variables[j]);
     return connections;
 }
@@ -663,7 +529,9 @@ std::string quote(const std::string &label) {
     return "'" + label + "'";
 }
 
-std::string restrict_block(const Instance &instance, const std::vector<int> &block) {
+enum class Top { TWO_CHILDREN, THREE_CHILDREN };
+
+std::string induced_subtree(const Instance &instance, const std::vector<int> &block, const Top top = Top::TWO_CHILDREN) {
     if (block.size() == 1)
         return quote(instance.labels[block[0]]) + ";";
     Graph graph = instance.trees.front();
@@ -698,80 +566,232 @@ std::string restrict_block(const Instance &instance, const std::vector<int> &blo
         if (parts.size() == 1)
             return parts[0];
         if (parts.size() != 2)
-            throw std::logic_error("invalid unrooted restriction");
+            throw std::logic_error("invalid induced subtree");
         return "(" + parts[0] + "," + parts[1] + ")";
     };
-    // Serialize with an artificial degree-two root on the first leaf's edge.
+    // Serialize from the first leaf's edge, or from the inner vertex next to it.
     const int a = block.front();
-    return "(" + quote(instance.labels[a]) + "," + branch(graph[a].front(), a) + ");";
+    std::string rest = branch(graph[a].front(), a);
+    if (top == Top::THREE_CHILDREN && block.size() > 2)
+        rest = rest.substr(1, rest.size() - 2);
+    return "(" + quote(instance.labels[a]) + "," + rest + ");";
 }
 
-void set_partition(UnrootedResult &result, const Instance &instance, const std::vector<std::vector<int>> &blocks) {
-    result.partition.clear();
-    result.forest.clear();
+void set_partition(UnrootedResult &result, const Instance &instance, const Blocks &blocks) {
     for (const auto &block : blocks) {
-        std::vector<std::string> labels;
+        auto &labels = result.partition.emplace_back();
         for (int a : block)
             labels.push_back(instance.labels[a]);
-        result.partition.push_back(std::move(labels));
-        result.forest.push_back(restrict_block(instance, block));
+        result.forest.push_back(induced_subtree(instance, block));
     }
     result.objective = static_cast<double>(blocks.size());
+}
+
+// Leaf sets of the components formed by the selected connections.
+template <class Backend>
+Blocks selected_blocks(const Model &model, const Backend &solver,
+                       const std::vector<typename Backend::Var> &connections) {
+    UnionFind components(model.leaves + static_cast<int>(model.states.size()));
+    for (std::size_t e = 0; e < model.edges.size(); ++e)
+        if (solver.value(connections[e]) > 0.5)
+            components.join(model.edges[e].first, model.edges[e].second);
+    std::map<int, std::vector<int>> groups;
+    for (int a = 0; a < model.leaves; ++a)
+        groups[components.find(a)].push_back(a);
+    Blocks blocks;
+    for (auto &[_, block] : groups)
+        blocks.push_back(std::move(block));
+    return blocks;
+}
+
+// Solve the block packing directly. Leaves outside selected blocks are alone.
+template <class Backend>
+std::vector<typename Backend::Var> encode_packing(const BlockPacking &packing, Backend &solver) {
+    std::vector<typename Backend::Var> variables;
+    for (const auto &block : packing.blocks)
+        variables.push_back(solver.variable("block_" + std::to_string(variables.size()), 1.0 - static_cast<double>(block.size())));
+    for (std::size_t r = 0; r < packing.capacities.size(); ++r) {
+        const auto row = solver.row("capacity_" + std::to_string(r), -solver.infinity(), 1);
+        for (int b : packing.capacities[r])
+            solver.coefficient(row, variables[b], 1);
+    }
+    return variables;
+}
+
+Blocks singletons(int leaves) {
+    Blocks blocks;
+    for (int a = 0; a < leaves; ++a)
+        blocks.push_back({a});
+    return blocks;
+}
+
+struct Solution {
+    Blocks blocks;
+    double lower_bound = 1;
+    bool optimal = false;
+};
+
+// Solve a presolved instance without common splits. Keeps the given blocks if
+// time runs out before the solver starts.
+void solve_model(Solution &solution, const Instance &instance, const UnrootedOptions &options, const Budget &budget) {
+    const int n = static_cast<int>(instance.labels.size());
+    const bool log = logging::enabled(options.log_level);
+    const auto model = build(instance, budget);
+    const auto packing = pack_blocks(instance, model, budget);
+    budget.check();
+    Solver solver(n, options);
+    const auto variables = packing ? encode_packing(*packing, solver) : encode(model, solver, budget);
+    if (log && packing)
+        logging::line("unrooted packing: enumerated=", packing->enumerated, " blocks=", packing->blocks.size(),
+                      " capacities=", packing->capacities.size());
+    else if (log)
+        logging::line("unrooted model: states=", model.states.size(), " connections=", variables.size());
+    solver.optimize(budget);
+    solution.optimal = solver.optimal();
+    // Every forest has an integral number of blocks.
+    solution.lower_bound = std::max(1.0, std::ceil(solver.bound() - 1e-5));
+    if (!solver.has_solution())
+        return;
+    if (packing) {
+        solution.blocks.clear();
+        std::vector<bool> covered(n);
+        for (std::size_t b = 0; b < variables.size(); ++b)
+            if (solver.value(variables[b]) > 0.5) {
+                solution.blocks.push_back(packing->blocks[b]);
+                for (int v : packing->blocks[b])
+                    covered[v] = true;
+            }
+        for (int v = 0; v < n; ++v)
+            if (!covered[v])
+                solution.blocks.push_back({v});
+    } else {
+        solution.blocks = selected_blocks(model, solver, variables);
+    }
+    if (std::abs(static_cast<double>(solution.blocks.size()) - solver.objective()) > 1e-5)
+        throw std::logic_error("unrooted forest objective does not match model");
+}
+
+Solution solve_instance(const Instance &instance, const UnrootedOptions &options, const Budget &budget);
+
+// Let S|L be a split of every tree. Write S+ for S plus a leaf p standing in for
+// L, and vice versa. A forest either has no block across the split, or joins the
+// blocks of p in forests of S+ and L+. Since opt(S) <= opt(S+) <= opt(S) + 1:
+// - If opt(S+) = opt(S), then p can join a block for free, and the optimum is
+//   opt(S) + opt(L+) - 1.
+// - Otherwise joining across the split never helps: it is opt(S) + opt(L).
+// So only the smaller side S needs two solves.
+Solution solve_split(const Instance &instance, const std::vector<int> &small, const std::vector<int> &large,
+                     const UnrootedOptions &options, const Budget &budget) {
+    const auto solve = [&](std::vector<int> leaves, const Budget &limit) {
+        Solution solution = solve_instance(induced_instance(instance, leaves), options, limit);
+        for (auto &block : solution.blocks)
+            for (int &v : block)
+                v = leaves[v];
+        return solution;
+    };
+    const auto with = [](std::vector<int> leaves, int leaf) {
+        leaves.push_back(leaf);
+        return leaves;
+    };
+    // Remove the stand-in leaf p and return the rest of its block.
+    const auto detach = [](Blocks &blocks, int p) {
+        const auto it = std::ranges::find_if(blocks, [&](const auto &block) { return std::ranges::contains(block, p); });
+        auto rest = std::move(*it);
+        blocks.erase(it);
+        std::erase(rest, p);
+        return rest;
+    };
+    const double share = static_cast<double>(small.size()) / static_cast<double>(2 * small.size() + large.size());
+    Solution result = solve(small, budget.fraction(share));
+    Solution extended = solve(with(small, large.front()), budget.fraction(share));
+    const bool exact = result.optimal && extended.optimal;
+    const bool join = exact && extended.blocks.size() == result.blocks.size();
+    Solution rest = solve(join ? with(large, small.front()) : large, budget);
+    if (join) {
+        auto block = detach(rest.blocks, small.front());
+        if (!block.empty()) {
+            const auto other = detach(extended.blocks, large.front());
+            block.insert(block.end(), other.begin(), other.end());
+            rest.blocks.push_back(std::move(block));
+            result.blocks = std::move(extended.blocks);
+        }
+    }
+    // Without both optima of S, the split still saves at most one block.
+    result.lower_bound = std::max(1.0, result.lower_bound + rest.lower_bound - (join || !exact ? 1 : 0));
+    result.optimal = exact && rest.optimal;
+    std::ranges::move(rest.blocks, std::back_inserter(result.blocks));
+    return result;
+}
+
+Solution solve_instance(const Instance &instance, const UnrootedOptions &options, const Budget &budget) {
+    Solution result{.blocks = singletons(static_cast<int>(instance.labels.size()))};
+    try {
+        const auto presolved = presolve(instance, budget);
+        const auto &reduced = presolved.instance;
+        const int n = static_cast<int>(reduced.labels.size());
+        if (logging::enabled(options.log_level))
+            logging::line("unrooted presolve: trees=", reduced.trees.size(), " leaves=", instance.labels.size(), "->", n);
+        Solution solution{.blocks = singletons(n)};
+        result.blocks = presolved.lift(solution.blocks);
+        if (n == 1) {
+            solution.optimal = true;
+        } else if (const auto small = balanced_common_split(reduced); !small.empty()) {
+            std::vector<int> large;
+            for (int v = 0; v < n; ++v)
+                if (!std::ranges::contains(small, v))
+                    large.push_back(v);
+            if (logging::enabled(options.log_level))
+                logging::line("unrooted split: leaves=", small.size(), "+", large.size());
+            solution = solve_split(reduced, small, large, options, budget);
+        } else {
+            solve_model(solution, reduced, options, budget);
+        }
+        result = {presolved.lift(std::move(solution.blocks)), solution.lower_bound, solution.optimal};
+    } catch (const TimedOut &) {
+        // The incumbent remains valid if time runs out before the solver starts.
+    }
+    return result;
 }
 
 } // namespace
 
 UnrootedResult solve_unrooted(const std::vector<std::string> &input, const UnrootedOptions &options) {
     const auto start = Clock::now();
-    if (options.timeout_seconds && (!std::isfinite(*options.timeout_seconds) || *options.timeout_seconds < 0))
-        throw std::invalid_argument("time limit must be finite and nonnegative");
-    Budget budget;
-    if (options.timeout_seconds &&
-        *options.timeout_seconds < std::chrono::duration<double>(Clock::time_point::max() - start).count())
-        budget.deadline = start + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(*options.timeout_seconds));
+    const Budget budget(start, options.timeout_seconds);
+    if (input.size() < 2)
+        throw std::invalid_argument("unrooted mode requires at least two trees");
     const Instance instance = parse(input);
-    const int n = static_cast<int>(instance.labels.size());
-    UnrootedResult result;
-    std::vector<std::vector<int>> singletons;
-    for (int a = 0; a < n; ++a)
-        singletons.push_back({a});
-    set_partition(result, instance, singletons);
     if (logging::enabled(options.log_level))
-        logging::line("experimental unrooted compact: trees=", input.size(), " leaves=", n, " rooted-reductions=disabled");
-    try {
-        const auto model = build(instance, budget);
-        budget.check();
-        Solver solver(n, options);
-        const auto connections = encode(model, solver, budget);
-        if (logging::enabled(options.log_level))
-            logging::line("unrooted model: states=", model.states.size(), " connections=", connections.size());
-        solver.optimize(budget);
-        result.optimal = solver.optimal();
-        result.lower_bound = std::max(1.0, solver.bound());
-        if (solver.has_solution()) {
-            UnionFind components(n + static_cast<int>(model.states.size()));
-            int j = 0;
-            for (const auto &[s, t] : model.edges)
-                if (solver.value(connections[j++]) > 0.5)
-                    components.join(s, t);
-            std::map<int, std::vector<int>> groups;
-            for (int a = 0; a < n; ++a)
-                groups[components.find(a)].push_back(a);
-            std::vector<std::vector<int>> blocks;
-            for (auto &[_, block] : groups)
-                blocks.push_back(std::move(block));
-            std::ranges::sort(blocks);
-            set_partition(result, instance, blocks);
-            if (std::abs(result.objective - solver.objective()) > 1e-5)
-                throw std::logic_error("unrooted forest objective does not match model");
-        }
-    } catch (const TimedOut &) {
-        // The singleton incumbent remains valid if model construction times out.
-    }
+        logging::line("experimental unrooted compact: trees=", input.size(), " leaves=", instance.labels.size());
+    const Solution solution = solve_instance(instance, options, budget);
+    UnrootedResult result;
+    set_partition(result, instance, solution.blocks);
+    result.optimal = solution.optimal;
+    result.lower_bound = solution.lower_bound;
     if (logging::enabled(options.log_level))
         logging::line("unrooted result: objective=", result.objective, " lower-bound=", result.lower_bound,
-                      " optimal=", result.optimal, " time-s=", std::chrono::duration<double>(Clock::now() - start).count());
+                      " optimal=", result.optimal, " time-s=", seconds(Clock::now() - start));
     return result;
+}
+
+std::vector<std::string> induced_forest_unrooted(
+    const std::string &tree,
+    const std::vector<std::vector<std::string>> &partition) {
+    const Instance instance = parse({tree});
+    std::vector<std::string> forest;
+    for (const auto &leaves : partition) {
+        if (leaves.empty())
+            throw std::invalid_argument("subtree needs at least one leaf");
+        std::set<int> block;
+        for (const auto &leaf : leaves) {
+            const auto it = std::ranges::lower_bound(instance.labels, leaf);
+            if (it == instance.labels.end() || *it != leaf)
+                throw std::invalid_argument("unknown leaf name");
+            block.insert(static_cast<int>(it - instance.labels.begin()));
+        }
+        forest.push_back(induced_subtree(instance, {block.begin(), block.end()}, Top::THREE_CHILDREN));
+    }
+    return forest;
 }
 
 } // namespace maffe::experimental

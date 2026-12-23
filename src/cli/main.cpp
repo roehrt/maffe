@@ -174,8 +174,8 @@ int main(int argc, char** argv) {
         .log_level = log_level,
         .heuristic_mode = MAFFE_COMPETITION_HEURISTIC_BUILD != 0,
     });
-    const auto restricted = maffe::restrict(parsed.trees, solution);
-    for (const auto& component : restricted)
+    const auto forest = maffe::induced_forest(parsed.trees.front(), solution);
+    for (const auto& component : forest)
         std::cout << component << '\n';
 
     return 0;

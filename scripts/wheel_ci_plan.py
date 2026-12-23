@@ -9,6 +9,9 @@ import tomllib
 
 PLATFORMS = {
     'linux': {'name': 'linux-x86_64', 'runner': 'ubuntu-24.04', 'identifier': 'manylinux_x86_64'},
+    'linux-arm64': {'name': 'linux-arm64', 'runner': 'ubuntu-24.04-arm', 'identifier': 'manylinux_aarch64'},
+    'macos-arm64': {'name': 'macos-arm64', 'runner': 'macos-15', 'identifier': 'macosx_arm64'},
+    'macos-x86_64': {'name': 'macos-x86_64', 'runner': 'macos-15-intel', 'identifier': 'macosx_x86_64'},
     'windows': {'name': 'windows-x86_64', 'runner': 'windows-2022', 'identifier': 'win_amd64'},
 }
 PYTHONS = ['3.11', '3.12', '3.13', '3.14']
@@ -37,7 +40,6 @@ def plan(event_name, ref_type, ref_name, event, version):
     return {
         'build_matrix': {'python': ['cp' + v.replace('.', '') for v in PYTHONS], 'platform': selected},
         'test_matrix': {'include': [dict(platform=p['name'], runner=p['runner'], python=v) for p in selected for v in PYTHONS]},
-        'experimental': scope == 'all',
         'publish_testpypi': publish_testpypi,
         'publish_pypi': publish_pypi,
     }

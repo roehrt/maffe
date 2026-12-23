@@ -2,7 +2,7 @@ project(
   'maffe',
   'cpp',
   meson_version: '>= 1.3.0',
-  version: '0.1.1',
+  version: '0.2.0',
   license: 'MIT',
   default_options: ['warning_level=3', 'cpp_std=c++23', 'b_lto=true'],
 )
@@ -181,6 +181,9 @@ core_sources = [
   'src/branchandprice/master/set_packing_heuristic.cpp',
   'src/branchandprice/master/set_packing_scip.cpp',
   'src/compact/compact_solver.cpp',
+  'src/compact/unrooted_blocks.cpp',
+  'src/compact/unrooted_model.cpp',
+  'src/compact/unrooted_presolve.cpp',
   'src/compact/unrooted_solver.cpp',
   'src/heuristic/colgen_heuristic.cpp',
   'src/heuristic/node_coverage.cpp',
@@ -190,9 +193,12 @@ core_sources = [
   'src/reductions/cherry_picking.cpp',
   'src/reductions/cluster_reduction.cpp',
   'src/reductions/cut_aware_cluster.cpp',
+  'src/reductions/cut_aware_cluster_search.cpp',
   'src/reductions/five_three_reduction.cpp',
   'src/reductions/orchestrator.cpp',
+  'src/reductions/presolve.cpp',
   'src/reductions/three_two_reduction.cpp',
+  'src/reductions/cut_propagation.cpp',
   'src/newick/newick.cpp',
   'src/util/scip_error_log.cpp',
 ]
@@ -269,6 +275,31 @@ else
     include_directories: include_dirs,
     build_by_default: false,
   ))
+  test('unrooted-presolve', executable(
+    'test-unrooted-presolve',
+    'tests/unrooted_presolve.cpp',
+    'src/compact/unrooted_blocks.cpp',
+    'src/compact/unrooted_model.cpp',
+    'src/compact/unrooted_presolve.cpp',
+    include_directories: include_dirs,
+    build_by_default: false,
+  ))
+  test('cut-aware-cluster', executable(
+    'test-cut-aware-cluster',
+    'tests/cut_aware_cluster.cpp',
+    include_directories: include_dirs,
+    dependencies: dependencies,
+    link_with: core_lib,
+    build_by_default: false,
+  ))
+  test('cut-propagation', executable(
+    'test-cut-propagation',
+    'tests/cut_propagation.cpp',
+    include_directories: include_dirs,
+    dependencies: dependencies,
+    link_with: core_lib,
+    build_by_default: false,
+  ))
   if get_option('cli')
     executable(
       'maffe-unrooted',
@@ -302,6 +333,12 @@ else
       link_with: core_lib,
       link_args: python_link_args,
       install: true,
+    )
+    # Type hints for a single-module extension need a stub-only package (PEP 561).
+    py.install_sources(
+      'bindings/python/maffe-stubs/__init__.pyi',
+      subdir: 'maffe-stubs',
+      pure: false,
     )
   endif
 endif

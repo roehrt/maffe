@@ -7,6 +7,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -15,6 +16,10 @@ namespace {
 
 struct Candidate {
     int view_index = -1;
+    // Leaves and rows the column occupies as sorted resource ids: leaf l is l,
+    // row r is leaf_count + r. See attach_resources.
+    std::span<const int> resources;
+    std::span<const int> forced_rows;
     int column_id = -1;
     double lp_value = 0.0;
     double dual_cost = 0.0;
@@ -28,15 +33,13 @@ struct Candidate {
 };
 
 struct State {
-    std::vector<int> leaf_owner;
-    std::vector<int> row_owner;
+    std::vector<int> owner; // selected candidate per resource, or -1
     std::vector<int> forced_cover_count;
     std::vector<char> selected;
     int saving = 0;
 
     State(const int leaf_count, const int row_count, const int forced_row_count, const int candidate_count)
-        : leaf_owner(leaf_count, -1),
-          row_owner(row_count, -1),
+        : owner(leaf_count + row_count, -1),
           forced_cover_count(forced_row_count, 0),
           selected(candidate_count, 0) {}
 };
@@ -102,15 +105,8 @@ struct PairBucket {
     return false;
 }
 
-[[nodiscard]] bool columns_compatible(
-    const std::span<const RootSetPackingColumnView> columns,
-    const Candidate& lhs,
-    const Candidate& rhs
-) {
-    const RootSetPackingColumnView& a = columns[lhs.view_index];
-    const RootSetPackingColumnView& b = columns[rhs.view_index];
-    return !sorted_ranges_intersect(a.leaves, b.leaves) &&
-           !sorted_ranges_intersect(a.row_indices, b.row_indices);
+[[nodiscard]] bool compatible(const Candidate& lhs, const Candidate& rhs) {
+    return !sorted_ranges_intersect(lhs.resources, rhs.resources);
 }
 
 [[nodiscard]] std::vector<Candidate> build_candidates(
@@ -137,6 +133,7 @@ struct PairBucket {
             static_cast<double>(saving);
         candidates.push_back(Candidate{
             .view_index = i,
+            .forced_rows = column.forced_rows,
             .column_id = column.column_id,
             .lp_value = lp_value,
             .dual_cost = dual_cost,
@@ -175,102 +172,78 @@ struct PairBucket {
     return candidates;
 }
 
-[[nodiscard]] bool can_add(
+// Store the resources of all candidates contiguously in candidate order, since
+// the heuristic scans the candidates over and over.
+[[nodiscard]] std::vector<int> attach_resources(
+    const int leaf_count,
     const std::span<const RootSetPackingColumnView> columns,
-    const std::vector<Candidate>& candidates,
-    const State& state,
-    const int candidate_index
+    std::vector<Candidate>& candidates
 ) {
-    const RootSetPackingColumnView& column = columns[candidates[candidate_index].view_index];
-    for (const int leaf : column.leaves) {
-        if (state.leaf_owner[leaf] >= 0)
-            return false;
+    std::size_t total = 0;
+    for (const Candidate& candidate : candidates) {
+        const auto& column = columns[candidate.view_index];
+        total += column.leaves.size() + column.row_indices.size();
     }
-    for (const int row : column.row_indices) {
-        if (state.row_owner[row] >= 0)
-            return false;
+    std::vector<int> storage;
+    storage.reserve(total);
+    for (Candidate& candidate : candidates) {
+        const auto& column = columns[candidate.view_index];
+        const std::size_t begin = storage.size();
+        storage.insert(storage.end(), column.leaves.begin(), column.leaves.end());
+        for (const int row : column.row_indices)
+            storage.push_back(leaf_count + row);
+        candidate.resources = std::span<const int>(storage.data() + begin, storage.size() - begin);
     }
-    return true;
+    return storage;
+}
+
+[[nodiscard]] bool can_add(const State& state, const Candidate& candidate) {
+    return std::ranges::all_of(candidate.resources, [&](const int resource) {
+        return state.owner[resource] < 0;
+    });
 }
 
 [[nodiscard]] bool can_add_after_removing(
-    const std::span<const RootSetPackingColumnView> columns,
-    const std::vector<Candidate>& candidates,
     const State& state,
-    const int candidate_index,
+    const Candidate& candidate,
     const int removed_candidate_index
 ) {
-    const RootSetPackingColumnView& column = columns[candidates[candidate_index].view_index];
-    for (const int leaf : column.leaves) {
-        const int owner = state.leaf_owner[leaf];
-        if (owner >= 0 && owner != removed_candidate_index)
-            return false;
-    }
-    for (const int row : column.row_indices) {
-        const int owner = state.row_owner[row];
-        if (owner >= 0 && owner != removed_candidate_index)
-            return false;
-    }
-    return true;
+    return std::ranges::all_of(candidate.resources, [&](const int resource) {
+        const int owner = state.owner[resource];
+        return owner < 0 || owner == removed_candidate_index;
+    });
 }
 
 [[nodiscard]] bool can_add_after_removing(
-    const std::span<const RootSetPackingColumnView> columns,
-    const std::vector<Candidate>& candidates,
     const State& state,
-    const int candidate_index,
+    const Candidate& candidate,
     const std::vector<char>& removed
 ) {
-    const RootSetPackingColumnView& column = columns[candidates[candidate_index].view_index];
-    for (const int leaf : column.leaves) {
-        const int owner = state.leaf_owner[leaf];
-        if (owner >= 0 && removed[owner] == 0)
-            return false;
-    }
-    for (const int row : column.row_indices) {
-        const int owner = state.row_owner[row];
-        if (owner >= 0 && removed[owner] == 0)
-            return false;
-    }
-    return true;
+    return std::ranges::all_of(candidate.resources, [&](const int resource) {
+        const int owner = state.owner[resource];
+        return owner < 0 || removed[owner] != 0;
+    });
 }
 
-void add_column(
-    const std::span<const RootSetPackingColumnView> columns,
-    const std::vector<Candidate>& candidates,
-    State& state,
-    const int candidate_index
-) {
-    const RootSetPackingColumnView& column = columns[candidates[candidate_index].view_index];
+void add_column(const std::vector<Candidate>& candidates, State& state, const int candidate_index) {
+    const Candidate& candidate = candidates[candidate_index];
     state.selected[candidate_index] = 1;
-    state.saving += candidates[candidate_index].saving;
-    for (const int leaf : column.leaves) {
-        state.leaf_owner[leaf] = candidate_index;
-    }
-    for (const int row : column.row_indices)
-        state.row_owner[row] = candidate_index;
-    for (const int row : column.forced_rows)
+    state.saving += candidate.saving;
+    for (const int resource : candidate.resources)
+        state.owner[resource] = candidate_index;
+    for (const int row : candidate.forced_rows)
         ++state.forced_cover_count[row];
 }
 
-void remove_column(
-    const std::span<const RootSetPackingColumnView> columns,
-    const std::vector<Candidate>& candidates,
-    State& state,
-    const int candidate_index
-) {
-    const RootSetPackingColumnView& column = columns[candidates[candidate_index].view_index];
+void remove_column(const std::vector<Candidate>& candidates, State& state, const int candidate_index) {
+    const Candidate& candidate = candidates[candidate_index];
     state.selected[candidate_index] = 0;
-    state.saving -= candidates[candidate_index].saving;
-    for (const int leaf : column.leaves) {
-        if (state.leaf_owner[leaf] == candidate_index)
-            state.leaf_owner[leaf] = -1;
+    state.saving -= candidate.saving;
+    for (const int resource : candidate.resources) {
+        if (state.owner[resource] == candidate_index)
+            state.owner[resource] = -1;
     }
-    for (const int row : column.row_indices) {
-        if (state.row_owner[row] == candidate_index)
-            state.row_owner[row] = -1;
-    }
-    for (const int row : column.forced_rows)
+    for (const int row : candidate.forced_rows)
         --state.forced_cover_count[row];
 }
 
@@ -280,30 +253,45 @@ void remove_column(
     });
 }
 
-void collect_conflicts(
-    const std::span<const RootSetPackingColumnView> columns,
-    const std::vector<Candidate>& candidates,
-    const State& state,
-    const int candidate_index,
-    std::vector<int>& seen,
-    std::vector<int>& conflicts,
-    int& stamp
-) {
-    conflicts.clear();
-    ++stamp;
-    const auto mark_conflict = [&](const int owner) {
-        if (owner < 0 || seen[owner] == stamp)
-            return;
-        seen[owner] = stamp;
-        conflicts.push_back(owner);
-    };
+// Finds the selected candidates that share a resource with a given one.
+class ConflictCollector {
+public:
+    explicit ConflictCollector(const std::vector<Candidate>& candidates)
+        : candidates_(candidates),
+          seen_(candidates.size(), 0) {}
 
-    const RootSetPackingColumnView& column = columns[candidates[candidate_index].view_index];
-    for (const int leaf : column.leaves)
-        mark_conflict(state.leaf_owner[leaf]);
-    for (const int row : column.row_indices)
-        mark_conflict(state.row_owner[row]);
-}
+    // False as soon as there are more than max_count conflicts, or conflicts
+    // that save max_saving or more together; most candidates fail early.
+    [[nodiscard]] bool collect(
+        const State& state,
+        const int candidate_index,
+        const int max_count,
+        const int max_saving = std::numeric_limits<int>::max()
+    ) {
+        conflicts_.clear();
+        ++stamp_;
+        int saving = 0;
+        for (const int resource : candidates_[candidate_index].resources) {
+            const int owner = state.owner[resource];
+            if (owner < 0 || seen_[owner] == stamp_)
+                continue;
+            seen_[owner] = stamp_;
+            conflicts_.push_back(owner);
+            saving += candidates_[owner].saving;
+            if (static_cast<int>(conflicts_.size()) > max_count || saving >= max_saving)
+                return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] const std::vector<int>& conflicts() const { return conflicts_; }
+
+private:
+    const std::vector<Candidate>& candidates_;
+    std::vector<int> seen_;
+    std::vector<int> conflicts_;
+    int stamp_ = 0;
+};
 
 void insert_pair_candidate(
     PairBucket& bucket,
@@ -327,21 +315,18 @@ void insert_pair_candidate(
 }
 
 [[nodiscard]] bool improve_pairs(
-    const std::span<const RootSetPackingColumnView> columns,
     const std::vector<Candidate>& candidates,
     State& state
 ) {
     std::vector<PairBucket> buckets(candidates.size());
-    std::vector<int> seen(candidates.size(), 0);
-    std::vector<int> conflicts;
-    int stamp = 0;
+    ConflictCollector collector(candidates);
+    const std::vector<int>& conflicts = collector.conflicts();
 
     for (int candidate_index = 0; candidate_index < static_cast<int>(candidates.size()); ++candidate_index) {
         if (state.selected[candidate_index] != 0)
             continue;
 
-        collect_conflicts(columns, candidates, state, candidate_index, seen, conflicts, stamp);
-        if (conflicts.size() == 1 && state.selected[conflicts.front()] != 0)
+        if (collector.collect(state, candidate_index, 1) && conflicts.size() == 1)
             insert_pair_candidate(buckets[conflicts.front()], candidates, candidate_index);
     }
 
@@ -357,14 +342,14 @@ void insert_pair_candidate(
         for (int i = 0; i < bucket.count; ++i) {
             const int first = bucket.candidates[i];
             if (state.selected[first] != 0 ||
-                !can_add_after_removing(columns, candidates, state, first, removed)) {
+                !can_add_after_removing(state, candidates[first], removed)) {
                 continue;
             }
             for (int j = i + 1; j < bucket.count; ++j) {
                 const int second = bucket.candidates[j];
                 if (state.selected[second] != 0 ||
-                    !can_add_after_removing(columns, candidates, state, second, removed) ||
-                    !columns_compatible(columns, candidates[first], candidates[second])) {
+                    !can_add_after_removing(state, candidates[second], removed) ||
+                    !compatible(candidates[first], candidates[second])) {
                     continue;
                 }
                 const int gain = candidates[first].saving + candidates[second].saving - candidates[removed].saving;
@@ -378,9 +363,9 @@ void insert_pair_candidate(
         if (best_gain <= 0)
             continue;
         State trial = state;
-        remove_column(columns, candidates, trial, removed);
-        add_column(columns, candidates, trial, best_first);
-        add_column(columns, candidates, trial, best_second);
+        remove_column(candidates, trial, removed);
+        add_column(candidates, trial, best_first);
+        add_column(candidates, trial, best_second);
         if (!forced_rows_covered(trial))
             continue;
         state = std::move(trial);
@@ -390,7 +375,6 @@ void insert_pair_candidate(
 }
 
 void greedy_refill(
-    const std::span<const RootSetPackingColumnView> columns,
     const std::vector<Candidate>& candidates,
     State& state
 ) {
@@ -398,13 +382,12 @@ void greedy_refill(
         static_cast<int>(candidates.size()),
         constants::scip_root_set_packing_heuristic_ejection_refill_limit);
     for (int candidate_index = 0; candidate_index < limit; ++candidate_index) {
-        if (state.selected[candidate_index] == 0 && can_add(columns, candidates, state, candidate_index))
-            add_column(columns, candidates, state, candidate_index);
+        if (state.selected[candidate_index] == 0 && can_add(state, candidates[candidate_index]))
+            add_column(candidates, state, candidate_index);
     }
 }
 
 [[nodiscard]] bool cover_forced_rows(
-    const std::span<const RootSetPackingColumnView> columns,
     const std::vector<Candidate>& candidates,
     State& state
 ) {
@@ -413,8 +396,7 @@ void greedy_refill(
 
     std::vector<std::vector<int>> covering(state.forced_cover_count.size());
     for (int candidate_index = 0; candidate_index < static_cast<int>(candidates.size()); ++candidate_index) {
-        const RootSetPackingColumnView& column = columns[candidates[candidate_index].view_index];
-        for (const int row : column.forced_rows)
+        for (const int row : candidates[candidate_index].forced_rows)
             covering[static_cast<std::size_t>(row)].push_back(candidate_index);
     }
 
@@ -436,47 +418,44 @@ void greedy_refill(
         for (const int candidate_index : covering[static_cast<std::size_t>(row)]) {
             if (state.selected[candidate_index] != 0)
                 continue;
-            if (!can_add(columns, candidates, state, candidate_index))
+            if (!can_add(state, candidates[candidate_index]))
                 continue;
             if (best < 0 || better_candidate(candidates[candidate_index], candidates[best]))
                 best = candidate_index;
         }
         if (best < 0)
             return false;
-        add_column(columns, candidates, state, best);
+        add_column(candidates, state, best);
     }
     return true;
 }
 
 [[nodiscard]] bool improve_ejection(
-    const std::span<const RootSetPackingColumnView> columns,
     const std::vector<Candidate>& candidates,
     State& state
 ) {
     const int limit = std::min(
         static_cast<int>(candidates.size()),
         constants::scip_root_set_packing_heuristic_ejection_candidate_limit);
-    std::vector<int> seen(candidates.size(), 0);
-    std::vector<int> conflicts;
-    int stamp = 0;
+    ConflictCollector collector(candidates);
+    const std::vector<int>& conflicts = collector.conflicts();
 
     State best = state;
     for (int candidate_index = 0; candidate_index < limit; ++candidate_index) {
         if (state.selected[candidate_index] != 0)
             continue;
-        collect_conflicts(columns, candidates, state, candidate_index, seen, conflicts, stamp);
-        if (conflicts.size() < 2 ||
-            static_cast<int>(conflicts.size()) > constants::scip_root_set_packing_heuristic_max_ejected) {
+        if (!collector.collect(state, candidate_index, constants::scip_root_set_packing_heuristic_max_ejected) ||
+            conflicts.size() < 2) {
             continue;
         }
 
         State trial = state;
         for (const int conflict : conflicts)
-            remove_column(columns, candidates, trial, conflict);
-        if (!can_add(columns, candidates, trial, candidate_index))
+            remove_column(candidates, trial, conflict);
+        if (!can_add(trial, candidates[candidate_index]))
             continue;
-        add_column(columns, candidates, trial, candidate_index);
-        greedy_refill(columns, candidates, trial);
+        add_column(candidates, trial, candidate_index);
+        greedy_refill(candidates, trial);
         if (forced_rows_covered(trial) && trial.saving > best.saving)
             best = std::move(trial);
     }
@@ -488,7 +467,6 @@ void greedy_refill(
 }
 
 [[nodiscard]] std::uint64_t exact_neighborhood_mask(
-    const std::span<const RootSetPackingColumnView> columns,
     const std::vector<Candidate>& candidates,
     const std::vector<int>& local
 ) {
@@ -497,7 +475,7 @@ void greedy_refill(
     for (int i = 0; i < count; ++i) {
         conflicts[i] |= std::uint64_t{1} << i;
         for (int j = i + 1; j < count; ++j) {
-            if (!columns_compatible(columns, candidates[local[i]], candidates[local[j]])) {
+            if (!compatible(candidates[local[i]], candidates[local[j]])) {
                 conflicts[i] |= std::uint64_t{1} << j;
                 conflicts[j] |= std::uint64_t{1} << i;
             }
@@ -567,23 +545,20 @@ void greedy_refill(
 }
 
 [[nodiscard]] bool improve_exact_neighborhood(
-    const std::span<const RootSetPackingColumnView> columns,
     const std::vector<Candidate>& candidates,
     State& state
 ) {
     const int seed_limit = std::min(
         static_cast<int>(candidates.size()),
         constants::scip_root_set_packing_heuristic_exact_seed_limit);
-    std::vector<int> seen(candidates.size(), 0);
-    std::vector<int> conflicts;
-    int stamp = 0;
+    ConflictCollector collector(candidates);
+    const std::vector<int>& conflicts = collector.conflicts();
 
     State best = state;
     for (int seed = 0; seed < seed_limit; ++seed) {
         if (state.selected[seed] != 0)
             continue;
-        collect_conflicts(columns, candidates, state, seed, seen, conflicts, stamp);
-        if (conflicts.empty() || static_cast<int>(conflicts.size()) > constants::scip_root_set_packing_heuristic_max_ejected)
+        if (!collector.collect(state, seed, constants::scip_root_set_packing_heuristic_max_ejected) || conflicts.empty())
             continue;
 
         std::vector<char> removed(candidates.size(), 0);
@@ -598,7 +573,7 @@ void greedy_refill(
         const auto add_local = [&](const int candidate_index) {
             if (candidate_index < 0 || in_local[candidate_index] != 0)
                 return;
-            if (!can_add_after_removing(columns, candidates, state, candidate_index, removed))
+            if (!can_add_after_removing(state, candidates[candidate_index], removed))
                 return;
             in_local[candidate_index] = 1;
             local.push_back(candidate_index);
@@ -626,7 +601,7 @@ void greedy_refill(
             return a.tie_break < b.tie_break;
         });
 
-        const std::uint64_t selected_mask = exact_neighborhood_mask(columns, candidates, local);
+        const std::uint64_t selected_mask = exact_neighborhood_mask(candidates, local);
         int local_saving = 0;
         for (int i = 0; i < static_cast<int>(local.size()); ++i) {
             if ((selected_mask & (std::uint64_t{1} << i)) != 0)
@@ -637,14 +612,14 @@ void greedy_refill(
 
         State trial = state;
         for (const int conflict : conflicts)
-            remove_column(columns, candidates, trial, conflict);
+            remove_column(candidates, trial, conflict);
         for (int i = 0; i < static_cast<int>(local.size()); ++i) {
             if ((selected_mask & (std::uint64_t{1} << i)) == 0)
                 continue;
-            if (trial.selected[local[i]] == 0 && can_add(columns, candidates, trial, local[i]))
-                add_column(columns, candidates, trial, local[i]);
+            if (trial.selected[local[i]] == 0 && can_add(trial, candidates[local[i]]))
+                add_column(candidates, trial, local[i]);
         }
-        greedy_refill(columns, candidates, trial);
+        greedy_refill(candidates, trial);
         if (forced_rows_covered(trial) && trial.saving > best.saving)
             best = std::move(trial);
     }
@@ -656,13 +631,11 @@ void greedy_refill(
 }
 
 void improve(
-    const std::span<const RootSetPackingColumnView> columns,
     const std::vector<Candidate>& candidates,
     State& state
 ) {
-    std::vector<int> seen(candidates.size(), 0);
-    std::vector<int> conflicts;
-    int stamp = 0;
+    ConflictCollector collector(candidates);
+    const std::vector<int>& conflicts = collector.conflicts();
 
     for (int pass = 0; pass < constants::scip_root_set_packing_heuristic_improvement_passes; ++pass) {
         bool changed = false;
@@ -670,24 +643,21 @@ void improve(
             if (state.selected[candidate_index] != 0)
                 continue;
 
-            collect_conflicts(columns, candidates, state, candidate_index, seen, conflicts, stamp);
-            int lost_saving = 0;
-            for (const int conflict : conflicts)
-                lost_saving += candidates[conflict].saving;
-            if (candidates[candidate_index].saving <= lost_saving)
+            const int any_count = std::numeric_limits<int>::max();
+            if (!collector.collect(state, candidate_index, any_count, candidates[candidate_index].saving))
                 continue;
 
             State trial = state;
             for (const int conflict : conflicts)
-                remove_column(columns, candidates, trial, conflict);
-            add_column(columns, candidates, trial, candidate_index);
+                remove_column(candidates, trial, conflict);
+            add_column(candidates, trial, candidate_index);
             if (!forced_rows_covered(trial))
                 continue;
             state = std::move(trial);
             changed = true;
         }
-        changed = improve_pairs(columns, candidates, state) || changed;
-        changed = improve_ejection(columns, candidates, state) || changed;
+        changed = improve_pairs(candidates, state) || changed;
+        changed = improve_ejection(candidates, state) || changed;
         if (!changed)
             break;
     }
@@ -697,18 +667,17 @@ void improve(
     const int leaf_count,
     const int row_count,
     const int forced_row_count,
-    const std::span<const RootSetPackingColumnView> columns,
     const std::vector<Candidate>& candidates,
     const std::vector<int>& order
 ) {
     State state(leaf_count, row_count, forced_row_count, static_cast<int>(candidates.size()));
-    if (!cover_forced_rows(columns, candidates, state))
+    if (!cover_forced_rows(candidates, state))
         return state;
     for (const int candidate_index : order) {
-        if (can_add(columns, candidates, state, candidate_index))
-            add_column(columns, candidates, state, candidate_index);
+        if (can_add(state, candidates[candidate_index]))
+            add_column(candidates, state, candidate_index);
     }
-    improve(columns, candidates, state);
+    improve(candidates, state);
     return state;
 }
 
@@ -750,6 +719,7 @@ RootSetPackingSolution solve_root_set_packing_heuristic(
     std::ranges::sort(candidates, better_candidate);
     if (candidates.empty())
         return {};
+    const std::vector<int> resources = attach_resources(leaf_count, columns, candidates);
 
     std::vector<int> order(candidates.size());
     for (int i = 0; i < static_cast<int>(order.size()); ++i)
@@ -757,7 +727,7 @@ RootSetPackingSolution solve_root_set_packing_heuristic(
 
     State best(leaf_count, row_count, forced_row_count, static_cast<int>(candidates.size()));
     const auto evaluate_order = [&](const std::vector<int>& current_order) {
-        State state = build_state(leaf_count, row_count, forced_row_count, columns, candidates, current_order);
+        State state = build_state(leaf_count, row_count, forced_row_count, candidates, current_order);
         if (forced_rows_covered(state) && state.saving > best.saving)
             best = std::move(state);
     };
@@ -844,7 +814,7 @@ RootSetPackingSolution solve_root_set_packing_heuristic(
     }
 
     if (forced_rows_covered(best))
-        (void)improve_exact_neighborhood(columns, candidates, best);
+        (void)improve_exact_neighborhood(candidates, best);
     if (!forced_rows_covered(best))
         return {};
     return solution_from_state(candidates, best);

@@ -163,16 +163,23 @@ template <class Solve>
     );
     without_columns = deduplicate_non_singleton_columns(std::move(without_columns));
 
+    // The first solution plus the placeholder as a singleton is feasible with
+    // q0 + 1 components, so the second solve always has an incumbent within
+    // the q0 + 1 relation, even when it stops early.
+    Result singleton_placeholder = without_result;
+    singleton_placeholder.partition.push_back({with_instance.trees.front().leaves() - 1});
+    sort_partition_blocks(singleton_placeholder.partition);
+    Result with_result = solve_subinstance(stats, with_instance, [&] {
+        return context.solve_residual(
+            with_instance,
+            &without_columns,
+            nullptr,
+            &singleton_placeholder,
+            objective_offset
+        );
+    });
     return RelatedSideResults{
-        .with_result = solve_subinstance(stats, with_instance, [&] {
-            return context.solve_residual(
-                with_instance,
-                &without_columns,
-                nullptr,
-                nullptr,
-                objective_offset
-            );
-        }),
+        .with_result = std::move(with_result),
         .without_result = std::move(without_result),
     };
 }

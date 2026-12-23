@@ -1,13 +1,21 @@
 # maffe
 
-`maffe` is an exact and heuristic solver for maximum agreement forest for two or more rooted bifurcating phylogenetic trees.
-It won the first place in all three tracks (Exact, Heuristic, Lower Bound) of the [PACE challenge 2026](https://pacechallenge.org/2026/).
+`maffe` is an exact and heuristic solver for the maximum agreement forest problem on two or more rooted bifurcating phylogenetic trees.
+It won first place in all three tracks (Exact, Heuristic, Lower Bound) of the [PACE Challenge 2026](https://pacechallenge.org/2026/).
 
-**Acknowledgements** The implementation was assisted by OpenAI’s Codex with GPT 5.4 and GPT
-5.5. We extensively tested the solver with fuzzing and [STRIDE instances](https://pace2026.imada.sdu.dk/) and take responsibility for
-its correctness.
+> [!NOTE]
+> The implementation was assisted by OpenAI’s Codex with GPT 5.4 and GPT
+> 5.5. We extensively tested the solver with fuzzing and [STRIDE instances](https://pace2026.imada.sdu.dk/) and take responsibility for
+> its correctness.
+> Since version 0.2.0, Claude Opus 5.5 and later versions have been used for coding and also to find ideas for
+> improving the presolve.
+
+- **New in version 0.2.0:** New cut propagation reduction rule, faster presolve overall, and an updated Python interface.
+- **New in version 0.1.1:** Unrooted trees are supported experimentally.
 
 ## Python Library
+
+Install from PyPI via:
 
 ```sh
 pip install maffe
@@ -19,13 +27,25 @@ Usage example:
 import maffe
 
 trees = ["((a,b),(c,d));", "((a,c),(b,d));"]
-partition = maffe.solve(trees) # solve_unrooted for unrooted trees
+partition = maffe.solve(trees)
 print(partition) # [['a', 'b'], ['c'], ['d']]
-forest = maffe.restrict_solution(trees, partition)
+forest = maffe.induced_forest(trees[0], partition)
 print(forest) # ['(a,b);', 'c;', 'd;']
 
 distance = maffe.rspr_dist(*trees)
 print(distance) # 2
+```
+
+For unrooted trees, use `solve` with `rooted=False`.
+Unrooted support is experimental and not as strong as the rooted one.
+
+```python
+trees = ["(a,b,(c,d));", "(a,c,(b,d));"]
+partition = maffe.solve(trees, rooted=False)
+forest = maffe.induced_forest(trees[0], partition, rooted=False)
+
+distance = maffe.tbr_dist(*trees)
+print(distance) # 1
 ```
 
 ## Build From Source
@@ -41,9 +61,9 @@ print(distance) # 2
 - patch
 
 The solver depends on SCIP Optimization Suite 10.0.2 and HiGHS 1.15.1.
-The competition build also uses ConicBundle for the heuristic binary.
+The competition build also uses ConicBundle for the heuristic solver.
 The Meson build script will automatically download and build all required solver dependencies.
-We optionally support Gurobi as (I)LP backend and expose Python bindings.
+Optionally, use Gurobi as the (I)LP backend with `-Dgurobi=enabled` and build the Python bindings with `-Dpython=true`.
 
 ### Build
 
@@ -61,24 +81,32 @@ meson setup build --buildtype=release
 meson compile -C build
 ```
 
-Run the solver with
+Run the solver with:
 
 ```sh
 ./build/maffe < instance.trees
 ```
 
-where `instances.trees` contains a list of bifurcating phylogenetic trees. 
+where `instance.trees` contains a list of bifurcating phylogenetic trees.
+
+The build also creates `maffe-unrooted`, our experimental solver for unrooted trees.
 
 ### Competition Build
 
-To build the competition binaries, which were submitted to optil.io and to the PACE Challenge 2026, use the Docker-based build script:
+To build static binaries in the competition configuration (optil.io and PACE Challenge 2026), use the Docker build script:
 
 ```sh
 ./scripts/build_competition.sh
 ```
 
-This writes static binaries `maffe-exact`, `maffe-heuristic`, and `maffe-lowerbound` to `dist-competition/`.
-However, for non-competition use, we recommend the default build.
+This writes `maffe-exact`, `maffe-heuristic`, and `maffe-lowerbound` to `dist-competition/`.
+However, we recommend the default build.
+
+To build the version used at PACE 2026, check out commit [`eb55f1a`](https://github.com/roehrt/maffe/tree/eb55f1a3c5c1a7c47e7d5f97c1c2d8943171875c):
+
+```sh
+git checkout eb55f1a
+```
 
 ## Citation
 

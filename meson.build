@@ -193,6 +193,7 @@ core_sources = [
   'src/reductions/five_three_reduction.cpp',
   'src/reductions/orchestrator.cpp',
   'src/reductions/three_two_reduction.cpp',
+  'src/reductions/cut_propagation.cpp',
   'src/newick/newick.cpp',
   'src/util/scip_error_log.cpp',
 ]
@@ -272,6 +273,14 @@ else
   test('cut-aware-cluster', executable(
     'test-cut-aware-cluster',
     'tests/cut_aware_cluster.cpp',
+    include_directories: include_dirs,
+    dependencies: dependencies,
+    link_with: core_lib,
+    build_by_default: false,
+  ))
+  test('cut-propagation', executable(
+    'test-cut-propagation',
+    'tests/cut_propagation.cpp',
     include_directories: include_dirs,
     dependencies: dependencies,
     link_with: core_lib,

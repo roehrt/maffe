@@ -40,6 +40,7 @@ struct ReductionCounters {
 struct PostCutCherryCounts {
     int three_two = 0;
     int five_three = 0;
+    int propagated_cuts = 0;
     int cherry = 0;
 };
 
@@ -72,6 +73,7 @@ struct PresolveTimings {
     double chain = 0.0;
     double three_two = 0.0;
     double five_three = 0.0;
+    double cut_propagation = 0.0;
     double cluster = 0.0;
     double cut_aware_cluster = 0.0;
     double subinstances = 0.0;
@@ -397,10 +399,15 @@ struct PreClusterReductions {
         apply_reduction(instance, lifts, objective_offset, "5-3 reduction", {.reductions = &five_three}, [&](const AnnotatedInstance& current) {
             return timed(timings.five_three, [&] { return try_five_three_reduction(current); });
         });
-        if (three_two == 0 && five_three == 0)
+        int propagated_cuts = 0;
+        apply_reduction(instance, lifts, objective_offset, "cut propagation", {.reductions = &propagated_cuts}, [&](const AnnotatedInstance& current) {
+            return timed(timings.cut_propagation, [&] { return try_cut_propagation(current); });
+        });
+        if (three_two == 0 && five_three == 0 && propagated_cuts == 0)
             break;
         counts.three_two += three_two;
         counts.five_three += five_three;
+        counts.propagated_cuts += propagated_cuts;
         while (auto next = timed(timings.cherry, [&] { return try_cherry_picking(instance); })) {
             require_common_leaf_count(next->instance, "post-cut cherry picking");
             const int before = instance.trees.front().leaves();
@@ -445,7 +452,7 @@ public:
         const auto post = apply_post_cut_cherry(instance_, lifts_, objective_offset_, timings_);
         round_.add_post_cut_counts(post, record_zero);
         cut_aware_enabled_ = cut_aware_enabled_ || post.three_two > 0 || post.five_three > 0;
-        return post.three_two + post.five_three;
+        return post.three_two + post.five_three + post.propagated_cuts;
     }
 
     [[nodiscard]] bool apply_normal_cluster() {
@@ -763,10 +770,10 @@ Result SolveContext::solve(AnnotatedInstance instance) {
                 active_problem_leaves_ = instance.trees.front().leaves();
                 const bool used_cluster = runner.apply_normal_cluster();
                 if (!used_cluster && instance.trees.size() == 2) {
-                    const int cut_reductions = runner.apply_post_cut(true);
-                    if (cut_reductions > 0 &&
-                        has_non_unknown_edge_states(instance) &&
-                        !has_edge_state(instance, EdgeState::FORCED)) {
+                    static_cast<void>(runner.apply_post_cut(true));
+                    // Generalized clusters are small cuts of the union graph
+                    // and need no cut edges, so look for them in any case.
+                    if (!has_edge_state(instance, EdgeState::FORCED)) {
                         const bool used_cut_cluster = runner.apply_cut_aware_cluster();
                         if (used_cut_cluster)
                             static_cast<void>(runner.apply_post_cut(true));
@@ -803,11 +810,12 @@ Result SolveContext::solve(AnnotatedInstance instance) {
             reduction_pct
         ));
         logging::line(std::format(
-            "presolve:   simple     cherry={:.3f}s chain={:.3f}s 3-2={:.3f}s 5-3={:.3f}s",
+            "presolve:   simple     cherry={:.3f}s chain={:.3f}s 3-2={:.3f}s 5-3={:.3f}s cuts={:.3f}s",
             timings.cherry,
             timings.chain,
             timings.three_two,
-            timings.five_three
+            timings.five_three,
+            timings.cut_propagation
         ));
         logging::line(std::format(
             "presolve:   cluster    normal={:.3f}s cut-aware={:.3f}s",

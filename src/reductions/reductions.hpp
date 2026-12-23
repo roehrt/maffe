@@ -75,6 +75,8 @@ std::optional<Reduced> try_cherry_picking(const AnnotatedInstance& instance);
 std::optional<Reduced> try_chain_rule(const AnnotatedInstance& instance);
 std::optional<Reduced> try_three_two_reduction(const AnnotatedInstance& instance);
 std::optional<Reduced> try_five_three_reduction(const AnnotatedInstance& instance);
+// Cuts every edge that no agreement forest can use (see cut_propagation.cpp).
+std::optional<Reduced> try_cut_propagation(const AnnotatedInstance& instance);
 std::optional<Reduced> try_cluster_reduction(
     const AnnotatedInstance& instance,
     SolveContext& context,

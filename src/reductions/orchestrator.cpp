@@ -40,7 +40,6 @@ struct ReductionCounters {
 struct PostCutCherryCounts {
     int three_two = 0;
     int five_three = 0;
-    int propagated_cuts = 0;
     int cherry = 0;
 };
 
@@ -53,12 +52,10 @@ struct PresolveRoundStats {
     std::optional<int> three_two;
     std::optional<int> five_three;
 
-    void add_post_cut_counts(const PostCutCherryCounts& counts, const bool record_zero) {
+    void add_post_cut_counts(const PostCutCherryCounts& counts) {
         cherry += counts.cherry;
-        if (record_zero || counts.three_two > 0)
-            three_two = three_two.value_or(0) + counts.three_two;
-        if (record_zero || counts.five_three > 0)
-            five_three = five_three.value_or(0) + counts.five_three;
+        three_two = three_two.value_or(0) + counts.three_two;
+        five_three = five_three.value_or(0) + counts.five_three;
     }
 
     [[nodiscard]] bool has_progress() const {
@@ -407,7 +404,6 @@ struct PreClusterReductions {
             break;
         counts.three_two += three_two;
         counts.five_three += five_three;
-        counts.propagated_cuts += propagated_cuts;
         while (auto next = timed(timings.cherry, [&] { return try_cherry_picking(instance); })) {
             require_common_leaf_count(next->instance, "post-cut cherry picking");
             const int before = instance.trees.front().leaves();
@@ -427,17 +423,17 @@ public:
         int& objective_offset,
         PresolveTimings& timings,
         PresolveRoundStats& round,
-        SolveContext& context,
-        bool& cut_aware_enabled
+        SolveContext& context
     ) : instance_(instance),
         lifts_(lifts),
         objective_offset_(objective_offset),
         timings_(timings),
         round_(round),
-        context_(context),
-        cut_aware_enabled_(cut_aware_enabled) {}
+        context_(context) {}
 
     void apply_pre_cluster() {
+        if (has_non_unknown_edge_states(instance_))
+            return;
         auto pre = apply_pre_cluster_reductions(instance_, timings_);
         round_.cherry += pre.cherry;
         round_.chain += pre.chain;
@@ -448,11 +444,27 @@ public:
         );
     }
 
-    [[nodiscard]] int apply_post_cut(const bool record_zero) {
-        const auto post = apply_post_cut_cherry(instance_, lifts_, objective_offset_, timings_);
-        round_.add_post_cut_counts(post, record_zero);
-        cut_aware_enabled_ = cut_aware_enabled_ || post.three_two > 0 || post.five_three > 0;
-        return post.three_two + post.five_three + post.propagated_cuts;
+    // Returns whether a cluster was reduced, so that another round may help.
+    [[nodiscard]] bool apply_clusters_and_cuts() {
+        const bool clean = !has_non_unknown_edge_states(instance_);
+        if (instance_.trees.size() != 2)
+            return clean && apply_normal_cluster();
+        if (has_edge_state(instance_, EdgeState::FORCED))
+            return false;
+        // The cut-aware reduction also finds every normal cluster. Look for
+        // clusters before cutting edges, since cuts can destroy them.
+        if (clean && apply_cut_aware_cluster())
+            return true;
+        apply_post_cut();
+        if (!apply_cut_aware_cluster())
+            return false;
+        apply_post_cut();
+        return true;
+    }
+
+private:
+    void apply_post_cut() {
+        round_.add_post_cut_counts(apply_post_cut_cherry(instance_, lifts_, objective_offset_, timings_));
     }
 
     [[nodiscard]] bool apply_normal_cluster() {
@@ -467,7 +479,6 @@ public:
         });
     }
 
-private:
     template <class Reducer>
     [[nodiscard]] bool apply_cluster(
         const std::string_view name,
@@ -499,7 +510,6 @@ private:
     PresolveTimings& timings_;
     PresolveRoundStats& round_;
     SolveContext& context_;
-    bool& cut_aware_enabled_;
 };
 
 [[nodiscard]] Result apply_lifts(Result result, std::vector<Lift>& lifts) {
@@ -746,7 +756,6 @@ Result SolveContext::solve(AnnotatedInstance instance) {
     std::vector<Lift> lifts;
     int objective_offset = 0;
     int presolve_round = 0;
-    bool cut_aware_enabled = has_edge_state(instance, EdgeState::CUT) && !has_edge_state(instance, EdgeState::FORCED);
     PresolveTimings timings;
     const int initial_leaves = instance.trees.front().leaves();
     const auto presolve_start = Clock::now();
@@ -764,31 +773,13 @@ Result SolveContext::solve(AnnotatedInstance instance) {
             active_problem_leaves_ = instance.trees.front().leaves();
 
             PresolveRoundStats round;
-            PresolveRoundRunner runner(instance, lifts, objective_offset, timings, round, *this, cut_aware_enabled);
-            if (!has_non_unknown_edge_states(instance)) {
-                runner.apply_pre_cluster();
-                active_problem_leaves_ = instance.trees.front().leaves();
-                const bool used_cluster = runner.apply_normal_cluster();
-                if (!used_cluster && instance.trees.size() == 2) {
-                    static_cast<void>(runner.apply_post_cut(true));
-                    // Generalized clusters are small cuts of the union graph
-                    // and need no cut edges, so look for them in any case.
-                    if (!has_edge_state(instance, EdgeState::FORCED)) {
-                        const bool used_cut_cluster = runner.apply_cut_aware_cluster();
-                        if (used_cut_cluster)
-                            static_cast<void>(runner.apply_post_cut(true));
-                    }
-                }
-            } else if (cut_aware_enabled && instance.trees.size() == 2 && !has_edge_state(instance, EdgeState::FORCED)) {
-                static_cast<void>(runner.apply_post_cut(true));
-                const bool used_cluster = runner.apply_cut_aware_cluster();
-                if (used_cluster)
-                    static_cast<void>(runner.apply_post_cut(true));
-            }
+            PresolveRoundRunner runner(instance, lifts, objective_offset, timings, round, *this);
+            runner.apply_pre_cluster();
+            active_problem_leaves_ = instance.trees.front().leaves();
+            const bool used_cluster = runner.apply_clusters_and_cuts();
             log_presolve_round(log_level_, presolve_round, presolve_start, instance, objective_offset, round);
-            if (round.cluster > 0)
-                continue;
-            break;
+            if (!used_cluster)
+                break;
         } catch (const SubsolveTimeout&) {
             break;
         }
@@ -863,18 +854,20 @@ Result SolveContext::solve_residual(
 ) {
     if (generated_columns != nullptr)
         generated_columns->clear();
-    if (const auto trivial = solve_trivial(instance))
-        return *trivial;
 
+    // Reduce two-tree subinstances like the whole instance: cutting edges inside
+    // a cluster can split it into much smaller ones.
     std::vector<Lift> lifts;
     int local_objective_offset = objective_offset;
-    if (!has_non_unknown_edge_states(instance)) {
-        PresolveTimings timings;
-        auto pre = apply_pre_cluster_reductions(instance, timings);
-        lifts = std::move(pre.lifts);
-        if (instance.trees.size() == 2) {
-            static_cast<void>(apply_post_cut_cherry(instance, lifts, local_objective_offset, timings));
-        }
+    PresolveTimings timings;
+    PresolveRoundStats round;
+    PresolveRoundRunner runner(instance, lifts, local_objective_offset, timings, round, *this);
+    while (true) {
+        if (const auto trivial = solve_trivial(instance))
+            return apply_lifts(*trivial, lifts);
+        runner.apply_pre_cluster();
+        if (instance.trees.size() != 2 || !runner.apply_clusters_and_cuts())
+            break;
     }
     const bool reductions_changed_instance = !lifts.empty() || local_objective_offset != objective_offset;
     const auto* exact_seed_columns = reductions_changed_instance ? nullptr : seed_columns;

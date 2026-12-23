@@ -64,9 +64,10 @@ private:
         // topologies independently of rooting and internal vertex numbers.
         std::map<std::pair<int, int>, int> branches;
         std::set<int> seen;
+        const int leaves = leaves_; // GCC 14 rejects members in a lambda with explicit this.
         std::erase_if(trees_, [&](const Graph &tree) {
             const auto shape = [&](this auto &&self, int v, int from) -> int {
-                if (v < leaves_)
+                if (v < leaves)
                     return v;
                 std::array<int, 2> children;
                 int j = 0;
@@ -75,7 +76,7 @@ private:
                         children[j++] = self(w, v);
                 std::ranges::sort(children);
                 return branches.emplace(std::pair{children[0], children[1]},
-                                        leaves_ + static_cast<int>(branches.size())).first->second;
+                                        leaves + static_cast<int>(branches.size())).first->second;
             };
             return !seen.insert(tree[root].empty() ? root : shape(parent(tree, root), root)).second;
         });
@@ -332,8 +333,10 @@ std::vector<int> balanced_common_split(const Instance &instance) {
                 return {v};
             std::vector<int> side;
             for (int w : tree[v])
-                if (w != from)
-                    side.append_range(self(w, v));
+                if (w != from) {
+                    const auto part = self(w, v);
+                    side.insert(side.end(), part.begin(), part.end());
+                }
             std::ranges::sort(side);
             if (static_cast<int>(side.size()) <= n - 2 && (i == 0 || common.contains(side)))
                 splits.insert(side);

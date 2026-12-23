@@ -18,7 +18,8 @@ struct UnrootedResult {
 };
 
 // Requires at least two unrooted binary trees with identical, unique leaf labels.
-// A degree-two Newick root is suppressed. No rooted reductions are used.
+// A degree-two Newick root is suppressed. Common subtrees and
+// chains are reduced before solving.
 UnrootedResult solve_unrooted(
     const std::vector<std::string> &trees,
     const UnrootedOptions &options = {});

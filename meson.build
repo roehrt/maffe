@@ -181,6 +181,9 @@ core_sources = [
   'src/branchandprice/master/set_packing_heuristic.cpp',
   'src/branchandprice/master/set_packing_scip.cpp',
   'src/compact/compact_solver.cpp',
+  'src/compact/unrooted_blocks.cpp',
+  'src/compact/unrooted_model.cpp',
+  'src/compact/unrooted_presolve.cpp',
   'src/compact/unrooted_solver.cpp',
   'src/heuristic/colgen_heuristic.cpp',
   'src/heuristic/node_coverage.cpp',
@@ -269,6 +272,15 @@ else
     'tests/tree_index.cpp',
     'src/branchandprice/master/root_master.cpp',
     'src/heuristic/node_coverage.cpp',
+    include_directories: include_dirs,
+    build_by_default: false,
+  ))
+  test('unrooted-presolve', executable(
+    'test-unrooted-presolve',
+    'tests/unrooted_presolve.cpp',
+    'src/compact/unrooted_blocks.cpp',
+    'src/compact/unrooted_model.cpp',
+    'src/compact/unrooted_presolve.cpp',
     include_directories: include_dirs,
     build_by_default: false,
   ))

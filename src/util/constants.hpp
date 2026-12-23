@@ -92,6 +92,10 @@ inline constexpr int compact_rectangle_pair_seed_max_degree = 256;
 inline constexpr int compact_rectangle_pair_seed_min_sources = 3;
 inline constexpr int compact_rectangle_pair_seed_candidate_limit = 50'000;
 
+// Unrooted model.
+// Conflicts between blocks take quadratic memory: about 0.5 GB at this limit.
+inline constexpr std::size_t unrooted_block_limit = 65'000;
+
 // Solver orchestration.
 inline constexpr int small_exact_leaves = 10;
 inline constexpr int verbose_residual_solve_leaves = 200;

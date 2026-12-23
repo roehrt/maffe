@@ -39,8 +39,6 @@ namespace maffe::experimental {
 namespace {
 
 Instance parse(const std::vector<std::string> &input) {
-    if (input.size() < 2)
-        throw std::invalid_argument("unrooted mode requires at least two trees");
     Instance result;
     std::map<std::string, int> labels;
     for (const auto &text : input) {
@@ -531,7 +529,9 @@ std::string quote(const std::string &label) {
     return "'" + label + "'";
 }
 
-std::string restrict_block(const Instance &instance, const std::vector<int> &block) {
+enum class Top { TWO_CHILDREN, THREE_CHILDREN };
+
+std::string restrict_block(const Instance &instance, const std::vector<int> &block, const Top top = Top::TWO_CHILDREN) {
     if (block.size() == 1)
         return quote(instance.labels[block[0]]) + ";";
     Graph graph = instance.trees.front();
@@ -569,9 +569,12 @@ std::string restrict_block(const Instance &instance, const std::vector<int> &blo
             throw std::logic_error("invalid unrooted restriction");
         return "(" + parts[0] + "," + parts[1] + ")";
     };
-    // Serialize with an artificial degree-two root on the first leaf's edge.
+    // Serialize from the first leaf's edge, or from the inner vertex next to it.
     const int a = block.front();
-    return "(" + quote(instance.labels[a]) + "," + branch(graph[a].front(), a) + ");";
+    std::string rest = branch(graph[a].front(), a);
+    if (top == Top::THREE_CHILDREN && block.size() > 2)
+        rest = rest.substr(1, rest.size() - 2);
+    return "(" + quote(instance.labels[a]) + "," + rest + ");";
 }
 
 void set_partition(UnrootedResult &result, const Instance &instance, const Blocks &blocks) {
@@ -755,6 +758,8 @@ Solution solve_instance(const Instance &instance, const UnrootedOptions &options
 UnrootedResult solve_unrooted(const std::vector<std::string> &input, const UnrootedOptions &options) {
     const auto start = Clock::now();
     const Budget budget(start, options.timeout_seconds);
+    if (input.size() < 2)
+        throw std::invalid_argument("unrooted mode requires at least two trees");
     const Instance instance = parse(input);
     if (logging::enabled(options.log_level))
         logging::line("experimental unrooted compact: trees=", input.size(), " leaves=", instance.labels.size());
@@ -767,6 +772,26 @@ UnrootedResult solve_unrooted(const std::vector<std::string> &input, const Unroo
         logging::line("unrooted result: objective=", result.objective, " lower-bound=", result.lower_bound,
                       " optimal=", result.optimal, " time-s=", seconds(Clock::now() - start));
     return result;
+}
+
+std::vector<std::string> restrict_unrooted(
+    const std::string &tree,
+    const std::vector<std::vector<std::string>> &partition) {
+    const Instance instance = parse({tree});
+    std::vector<std::string> forest;
+    for (const auto &leaves : partition) {
+        if (leaves.empty())
+            throw std::invalid_argument("subtree needs at least one leaf");
+        std::set<int> block;
+        for (const auto &leaf : leaves) {
+            const auto it = std::ranges::lower_bound(instance.labels, leaf);
+            if (it == instance.labels.end() || *it != leaf)
+                throw std::invalid_argument("unknown leaf name");
+            block.insert(static_cast<int>(it - instance.labels.begin()));
+        }
+        forest.push_back(restrict_block(instance, {block.begin(), block.end()}, Top::THREE_CHILDREN));
+    }
+    return forest;
 }
 
 } // namespace maffe::experimental

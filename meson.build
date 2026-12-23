@@ -334,5 +334,11 @@ else
       link_args: python_link_args,
       install: true,
     )
+    # Type hints for a single-module extension need a stub-only package (PEP 561).
+    py.install_sources(
+      'bindings/python/maffe-stubs/__init__.pyi',
+      subdir: 'maffe-stubs',
+      pure: false,
+    )
   endif
 endif

@@ -70,18 +70,28 @@ namespace {
     return solve_partition(trees, approx_factor, approx_offset, log_level);
 }
 
-[[nodiscard]] std::string restrict_tree_impl(
+[[nodiscard]] std::vector<std::vector<std::string>> solve_unrooted_impl(
     const std::vector<std::string>& trees,
-    const std::vector<std::string>& leaves
+    const maffe::LogLevel log_level
 ) {
-    return maffe::restrict(trees, leaves);
+    maffe::experimental::UnrootedOptions options;
+    options.log_level = log_level;
+    py::gil_scoped_release release;
+    return maffe::experimental::solve_unrooted(trees, options).partition;
 }
 
-[[nodiscard]] std::vector<std::string> restrict_solution_impl(
-    const std::vector<std::string>& trees,
-    const std::vector<std::vector<std::string>>& partition
+[[nodiscard]] std::vector<std::string> induced_forest_impl(
+    const std::string& tree,
+    const std::vector<std::vector<std::string>>& partition,
+    const bool rooted
 ) {
-    return maffe::restrict(trees, partition);
+    py::gil_scoped_release release;
+    return rooted ? maffe::restrict({tree}, partition) : maffe::experimental::restrict_unrooted(tree, partition);
+}
+
+void warn_deprecated(const char* const message) {
+    if (PyErr_WarnEx(PyExc_DeprecationWarning, message, 1) != 0)
+        throw py::error_already_set();
 }
 
 [[nodiscard]] std::string strip_trailing_semicolon(std::string tree) {
@@ -128,18 +138,20 @@ PYBIND11_MODULE(maffe, m) {
     m.def(
         "solve",
         [log_level_type](const std::vector<std::string>& trees,
+            const bool rooted,
             const double approx_factor,
             const int approx_offset,
             const py::object& log_level) {
-            return solve_impl(
-                trees,
-                approx_factor,
-                approx_offset,
-                parse_log_level(log_level.ptr(), *log_level_type)
-            );
+            const auto level = parse_log_level(log_level.ptr(), *log_level_type);
+            if (rooted)
+                return solve_impl(trees, approx_factor, approx_offset, level);
+            if (approx_factor != 1.0 || approx_offset != 0)
+                throw py::value_error("approx_factor and approx_offset require rooted=True");
+            return solve_unrooted_impl(trees, level);
         },
         py::arg("trees"),
         py::kw_only(),
+        py::arg("rooted") = true,
         py::arg("approx_factor") = 1.0,
         py::arg("approx_offset") = 0,
         py::arg("log_level") = py::int_(0)
@@ -148,10 +160,8 @@ PYBIND11_MODULE(maffe, m) {
         "solve_unrooted",
         [log_level_type](const std::vector<std::string>& trees,
             const py::object& log_level) {
-            maffe::experimental::UnrootedOptions options;
-            options.log_level = parse_log_level(log_level.ptr(), *log_level_type);
-            py::gil_scoped_release release;
-            return maffe::experimental::solve_unrooted(trees, options).partition;
+            warn_deprecated("solve_unrooted is deprecated, use solve(..., rooted=False)");
+            return solve_unrooted_impl(trees, parse_log_level(log_level.ptr(), *log_level_type));
         },
         py::arg("trees"),
         py::kw_only(),
@@ -180,17 +190,52 @@ PYBIND11_MODULE(maffe, m) {
         py::arg("log_level") = py::int_(0)
     );
     m.def(
-        "restrict_tree",
-        &restrict_tree_impl,
-        py::arg("trees"),
+        "tbr_dist",
+        [log_level_type](const std::string& first,
+            const std::string& second,
+            const py::object& log_level) {
+            const auto level = parse_log_level(log_level.ptr(), *log_level_type);
+            return static_cast<int>(solve_unrooted_impl({first, second}, level).size()) - 1;
+        },
+        py::arg("first"),
+        py::arg("second"),
+        py::kw_only(),
+        py::arg("log_level") = py::int_(0)
+    );
+    m.def(
+        "induced_subtree",
+        [](const std::string& tree, const std::vector<std::string>& leaves, const bool rooted) {
+            return induced_forest_impl(tree, {leaves}, rooted).front();
+        },
+        py::arg("tree"),
         py::arg("leaves"),
-        py::call_guard<py::gil_scoped_release>()
+        py::kw_only(),
+        py::arg("rooted") = true
+    );
+    m.def(
+        "induced_forest",
+        &induced_forest_impl,
+        py::arg("tree"),
+        py::arg("partition"),
+        py::kw_only(),
+        py::arg("rooted") = true
+    );
+    m.def(
+        "restrict_tree",
+        [](const std::vector<std::string>& trees, const std::vector<std::string>& leaves) {
+            warn_deprecated("restrict_tree is deprecated, use induced_subtree(tree, leaves)");
+            return maffe::restrict(trees, leaves);
+        },
+        py::arg("trees"),
+        py::arg("leaves")
     );
     m.def(
         "restrict_solution",
-        &restrict_solution_impl,
+        [](const std::vector<std::string>& trees, const std::vector<std::vector<std::string>>& partition) {
+            warn_deprecated("restrict_solution is deprecated, use induced_forest(tree, partition)");
+            return maffe::restrict(trees, partition);
+        },
         py::arg("trees"),
-        py::arg("partition"),
-        py::call_guard<py::gil_scoped_release>()
+        py::arg("partition")
     );
 }

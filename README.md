@@ -19,13 +19,24 @@ Usage example:
 import maffe
 
 trees = ["((a,b),(c,d));", "((a,c),(b,d));"]
-partition = maffe.solve(trees) # solve_unrooted for unrooted trees
+partition = maffe.solve(trees)
 print(partition) # [['a', 'b'], ['c'], ['d']]
-forest = maffe.restrict_solution(trees, partition)
+forest = maffe.induced_forest(trees[0], partition)
 print(forest) # ['(a,b);', 'c;', 'd;']
 
 distance = maffe.rspr_dist(*trees)
 print(distance) # 2
+```
+
+For unrooted trees, pass `rooted=False` and use the TBR instead of the rSPR distance:
+
+```python
+trees = ["(a,b,(c,d));", "(a,c,(b,d));"]
+partition = maffe.solve(trees, rooted=False)
+forest = maffe.induced_forest(trees[0], partition, rooted=False)
+
+distance = maffe.tbr_dist(*trees)
+print(distance) # 1
 ```
 
 ## Build From Source

@@ -3,9 +3,10 @@
 #include "util/tree_ops.hpp"
 
 #include <algorithm>
+#include <array>
 #include <optional>
-#include <span>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace maffe {
@@ -23,89 +24,84 @@ struct ThreeTwoCandidate {
     return instance.trees.size() == 2 && instance.trees.front().leaves() >= 3;
 }
 
-// NOLINTBEGIN(bugprone-easily-swappable-parameters)
-[[nodiscard]] std::optional<int> lowest_common_ancestor(
-    const Tree& tree,
-    int a,
-    int b
-) {
-    std::vector<char> seen(tree.vertices(), false);
-    for (int node = a;;) {
-        seen[node] = true;
-        if (tree.parent[node] < 0 || tree.edge_state[node] == EdgeState::CUT)
-            break;
-        node = tree.parent[node];
-    }
-    for (int node = b;;) {
-        if (seen[node])
-            return node;
-        if (tree.parent[node] < 0 || tree.edge_state[node] == EdgeState::CUT)
-            break;
-        node = tree.parent[node];
-    }
-    return std::nullopt;
-}
-// NOLINTEND(bugprone-easily-swappable-parameters)
-
-[[nodiscard]] std::optional<int> unique_hanging_subtree(
-    const Tree& tree,
-    const std::span<const std::array<int, 2>> children,
-    const int a,
-    const int b
-) {
-    const auto join = lowest_common_ancestor(tree, a, b);
-    if (!join)
-        return std::nullopt;
-
-    int hanging = -1;
-    const auto scan_branch = [&](int leaf) -> bool {
-        int child = leaf;
-        for (int parent = tree.parent[child];
-             parent >= 0 && tree.edge_state[child] != EdgeState::CUT && parent != *join;
-             parent = tree.parent[child]) {
-            const int sibling = detail::other_child(children, parent, child);
-            if (sibling >= 0) {
-                if (hanging >= 0)
-                    return false;
-                hanging = sibling;
-            }
-            child = parent;
+// The uncut children, their leaf counts and the cherries of a forest, kept up
+// to date while edges are cut.
+class ForestState {
+public:
+    explicit ForestState(const Tree& tree)
+        : tree_(tree), children_(detail::tree_children(tree)), leaf_count_(detail::subtree_leaf_counts(tree, children_)) {
+        for (int node = tree.leaves(); node < tree.vertices(); ++node) {
+            if (is_cherry(node))
+                cherries_.push_back(node);
         }
-        if (tree.parent[child] >= 0 && tree.edge_state[child] == EdgeState::CUT && child != *join)
-            return false;
-        return true;
-    };
+    }
 
-    if (!scan_branch(a) || !scan_branch(b) || hanging < 0)
-        return std::nullopt;
-    return hanging;
-}
+    // Parents of cherries. Cutting edges only ever removes some.
+    [[nodiscard]] const std::vector<int>& cherries() const { return cherries_; }
+    [[nodiscard]] const std::array<int, 2>& children(const int node) const { return children_[node]; }
+    [[nodiscard]] int leaf_count(const int node) const { return leaf_count_[node]; }
 
-[[nodiscard]] std::optional<ThreeTwoCandidate> find_best_three_two_candidate(const AnnotatedInstance& instance) {
-    if (!valid_tree_count(instance))
-        return {};
-    std::vector children = {
-        detail::tree_children(instance.trees[0]),
-        detail::tree_children(instance.trees[1]),
-    };
-    std::vector subtree = {
-        detail::subtree_leaf_counts(instance.trees[0], children[0]),
-        detail::subtree_leaf_counts(instance.trees[1], children[1]),
-    };
+    // The subtree hanging off the path between leaves a and b if there is
+    // exactly one. Both ends walk up to their common ancestor; parents have
+    // larger ids than their children, so the smaller end is always below it.
+    [[nodiscard]] std::optional<int> unique_hanging_subtree(int a, int b) const {
+        // The last step of each end into the common ancestor passes the other
+        // end's branch, so exactly three siblings are passed in total.
+        int passed = 0;
+        int siblings = 0; // xor of the passed siblings
+        while (a != b) {
+            if (a > b)
+                std::swap(a, b);
+            const int parent = tree_.parent[a];
+            if (parent < 0 || tree_.edge_state[a] == EdgeState::CUT)
+                return std::nullopt;
+            if (const int sibling = detail::other_child(children_, parent, a); sibling >= 0) {
+                if (++passed > 3)
+                    return std::nullopt;
+                siblings ^= sibling;
+            }
+            a = parent;
+        }
+        if (passed != 3)
+            return std::nullopt;
+        const auto [left, right] = children_[a];
+        return siblings ^ left ^ right;
+    }
 
+    void cut(const int edge) {
+        const int removed = leaf_count_[edge];
+        const int parent = tree_.parent[edge];
+        children_[parent] = {detail::other_child(children_, parent, edge), -1};
+        for (int node = parent;; node = tree_.parent[node]) {
+            leaf_count_[node] -= removed;
+            if (tree_.parent[node] < 0 || tree_.edge_state[node] == EdgeState::CUT)
+                break;
+        }
+        tree_.edge_state[edge] = EdgeState::CUT;
+        std::erase_if(cherries_, [&](const int node) { return !is_cherry(node); });
+    }
+
+    [[nodiscard]] Tree take_tree() { return std::move(tree_); }
+
+private:
+    [[nodiscard]] bool is_cherry(const int node) const {
+        const auto [left, right] = children_[node];
+        return left >= 0 && right >= 0 && left < tree_.leaves() && right < tree_.leaves();
+    }
+
+    Tree tree_;
+    std::vector<std::array<int, 2>> children_;
+    std::vector<int> leaf_count_;
+    std::vector<int> cherries_;
+};
+
+[[nodiscard]] std::optional<ThreeTwoCandidate> find_best_three_two_candidate(const std::array<ForestState, 2>& forests) {
     std::optional<ThreeTwoCandidate> best;
     for (int cherry_tree = 0; cherry_tree < 2; ++cherry_tree) {
         const int other_tree = cherry_tree ^ 1;
-        for (int node = instance.trees[cherry_tree].leaves(); node < instance.trees[cherry_tree].vertices(); ++node) {
-            const auto [left, right] = children[cherry_tree][node];
-            if (left < 0 || right < 0)
-                continue;
-            if (left >= instance.trees[cherry_tree].leaves() || right >= instance.trees[cherry_tree].leaves())
-                continue;
-
-            const int a = std::min(left, right);
-            const int b = std::max(left, right);
-            const auto hanging = unique_hanging_subtree(instance.trees[other_tree], children[other_tree], a, b);
+        for (const int node : forests[cherry_tree].cherries()) {
+            const auto [a, b] = std::minmax({forests[cherry_tree].children(node)[0], forests[cherry_tree].children(node)[1]});
+            const auto hanging = forests[other_tree].unique_hanging_subtree(a, b);
             if (!hanging)
                 continue;
 
@@ -114,7 +110,7 @@ struct ThreeTwoCandidate {
                 .a = a,
                 .b = b,
                 .cut_edge = *hanging,
-                .subtree = subtree[other_tree][*hanging],
+                .subtree = forests[other_tree].leaf_count(*hanging),
             };
             if (!best || std::tie(best->subtree, best->cut_tree, best->cut_edge, best->a, best->b) <
                 std::tie(candidate.subtree, candidate.cut_tree, candidate.cut_edge, candidate.a, candidate.b))
@@ -130,20 +126,17 @@ std::optional<Reduced> try_three_two_reduction(const AnnotatedInstance& instance
     if (!valid_tree_count(instance))
         return std::nullopt;
 
-    AnnotatedInstance reduced = instance;
+    std::array forests{ForestState(instance.trees[0]), ForestState(instance.trees[1])};
     int reductions = 0;
-    while (true) {
-        const auto candidate = find_best_three_two_candidate(reduced);
-        if (!candidate)
-            break;
-        reduced.trees[candidate->cut_tree].edge_state[candidate->cut_edge] = EdgeState::CUT;
+    while (const auto candidate = find_best_three_two_candidate(forests)) {
+        forests[candidate->cut_tree].cut(candidate->cut_edge);
         ++reductions;
     }
     if (reductions == 0)
         return std::nullopt;
 
     return Reduced{
-        .instance = std::move(reduced),
+        .instance = {.trees = {forests[0].take_tree(), forests[1].take_tree()}},
         .lift = [](Result result) { return result; },
         .reduction_count = reductions,
     };

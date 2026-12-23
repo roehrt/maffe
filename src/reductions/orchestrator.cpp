@@ -6,6 +6,7 @@
 #include "maffe/common.hpp"
 #include "reductions/reductions.hpp"
 #include "reductions/detail/binary_tree_view.hpp"
+#include "reductions/detail/presolve.hpp"
 #include "util/partition_ops.hpp"
 #include "util/log.hpp"
 #include "util/constants.hpp"
@@ -14,7 +15,6 @@
 #include <cmath>
 #include <chrono>
 #include <format>
-#include <iterator>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -27,62 +27,6 @@ namespace maffe {
 namespace {
 
 using Clock = std::chrono::steady_clock;
-constexpr std::string_view kPresolveHeader =
-    "presolve:   time | round | leaves | dualbound | cherry | chain | 3-2 | 5-3 | cluster | #sub | maxsub";
-
-struct ReductionCounters {
-    int* reductions = nullptr;
-    int* subinstances = nullptr;
-    int* largest_subinstance = nullptr;
-    double* subinstance_seconds = nullptr;
-};
-
-struct PostCutCherryCounts {
-    int three_two = 0;
-    int five_three = 0;
-    int cherry = 0;
-};
-
-struct PresolveRoundStats {
-    int cherry = 0;
-    int chain = 0;
-    int cluster = 0;
-    int subinstances = 0;
-    int largest_subinstance = 0;
-    std::optional<int> three_two;
-    std::optional<int> five_three;
-
-    void add_post_cut_counts(const PostCutCherryCounts& counts) {
-        cherry += counts.cherry;
-        three_two = three_two.value_or(0) + counts.three_two;
-        five_three = five_three.value_or(0) + counts.five_three;
-    }
-
-    [[nodiscard]] bool has_progress() const {
-        return cherry > 0 || chain > 0 || cluster > 0 ||
-            (three_two.has_value() && *three_two > 0) ||
-            (five_three.has_value() && *five_three > 0);
-    }
-};
-
-struct PresolveTimings {
-    double cherry = 0.0;
-    double chain = 0.0;
-    double three_two = 0.0;
-    double five_three = 0.0;
-    double cut_propagation = 0.0;
-    double cluster = 0.0;
-    double cut_aware_cluster = 0.0;
-    double subinstances = 0.0;
-};
-
-template <class F>
-auto timed(double& seconds, F&& f) {
-    const auto start = Clock::now();
-    auto result = std::forward<F>(f)();
-    seconds += std::chrono::duration<double>(Clock::now() - start).count();
-    return result;
-}
 
 void enumerate_partitions(
     const std::vector<detail::BinaryTreeView>& trees,
@@ -141,37 +85,6 @@ void enumerate_partitions(
         }
     }
     return false;
-}
-
-[[nodiscard]] bool has_common_leaf_count(const AnnotatedInstance& instance) {
-    if (instance.trees.empty())
-        return true;
-    const int leaves = instance.trees.front().leaves();
-    for (const auto& tree : instance.trees) {
-        if (tree.leaves() != leaves)
-            return false;
-    }
-    return true;
-}
-
-[[nodiscard]] std::string leaf_count_list(const AnnotatedInstance& instance) {
-    std::string result;
-    for (int i = 0; i < static_cast<int>(instance.trees.size()); ++i) {
-        if (i > 0)
-            result += ",";
-        result += std::format("{}", instance.trees[i].leaves());
-    }
-    return result;
-}
-
-void require_common_leaf_count(const AnnotatedInstance& instance, const std::string_view source) {
-    if (!has_common_leaf_count(instance)) {
-        throw std::runtime_error(std::format(
-            "{} produced mismatched leaf counts [{}]",
-            source,
-            leaf_count_list(instance)
-        ));
-    }
 }
 
 [[nodiscard]] bool has_non_unknown_edge_states(const AnnotatedInstance& instance) {
@@ -252,41 +165,6 @@ void validate_acceptance_rule(const double acceptable_factor) {
     return std::max(0.0, std::chrono::duration<double>(*deadline - Clock::now()).count());
 }
 
-template <class TryReduce>
-bool apply_reduction(
-    AnnotatedInstance& instance,
-    std::vector<Lift>& lifts,
-    int& objective_offset,
-    const std::string_view name,
-    const ReductionCounters& counters,
-    TryReduce&& try_reduce
-) {
-    if (auto reduced = std::forward<TryReduce>(try_reduce)(instance)) {
-        require_common_leaf_count(reduced->instance, name);
-        lifts.push_back(std::move(reduced->lift));
-        objective_offset += reduced->objective_offset;
-        if (counters.reductions != nullptr)
-            *counters.reductions = reduced->reduction_count;
-        if (counters.subinstances != nullptr)
-            *counters.subinstances = reduced->subinstance_count;
-        if (counters.largest_subinstance != nullptr)
-            *counters.largest_subinstance = reduced->largest_subinstance;
-        if (counters.subinstance_seconds != nullptr)
-            *counters.subinstance_seconds = reduced->subinstance_seconds;
-        instance = std::move(reduced->instance);
-        return true;
-    }
-    if (counters.reductions != nullptr)
-        *counters.reductions = 0;
-    if (counters.subinstances != nullptr)
-        *counters.subinstances = 0;
-    if (counters.largest_subinstance != nullptr)
-        *counters.largest_subinstance = 0;
-    if (counters.subinstance_seconds != nullptr)
-        *counters.subinstance_seconds = 0.0;
-    return false;
-}
-
 [[nodiscard]] Result solve_exact(
     const AnnotatedInstance& instance,
     const std::vector<std::vector<int>>* const seed_columns = nullptr,
@@ -347,245 +225,6 @@ bool apply_reduction(
     };
 }
 
-struct PreClusterReductions {
-    std::vector<Lift> lifts;
-    int cherry = 0;
-    int chain = 0;
-};
-
-[[nodiscard]] PreClusterReductions apply_pre_cluster_reductions(
-    AnnotatedInstance& instance,
-    PresolveTimings& timings
-) {
-    PreClusterReductions summary;
-    while (true) {
-        if (auto next = timed(timings.cherry, [&] { return try_cherry_picking(instance); })) {
-            require_common_leaf_count(next->instance, "cherry picking");
-            const int before = instance.trees.front().leaves();
-            summary.lifts.push_back(std::move(next->lift));
-            instance = std::move(next->instance);
-            summary.cherry += before - instance.trees.front().leaves();
-            continue;
-        }
-        if (auto next = timed(timings.chain, [&] { return try_chain_rule(instance); })) {
-            require_common_leaf_count(next->instance, "chain reduction");
-            const int before = instance.trees.front().leaves();
-            summary.lifts.push_back(std::move(next->lift));
-            instance = std::move(next->instance);
-            summary.chain += before - instance.trees.front().leaves();
-            continue;
-        }
-        break;
-    }
-    return summary;
-}
-
-[[nodiscard]] PostCutCherryCounts apply_post_cut_cherry(
-    AnnotatedInstance& instance,
-    std::vector<Lift>& lifts,
-    int& objective_offset,
-    PresolveTimings& timings
-) {
-    PostCutCherryCounts counts;
-    while (true) {
-        int three_two = 0;
-        int five_three = 0;
-        apply_reduction(instance, lifts, objective_offset, "3-2 reduction", {.reductions = &three_two}, [&](const AnnotatedInstance& current) {
-            return timed(timings.three_two, [&] { return try_three_two_reduction(current); });
-        });
-        apply_reduction(instance, lifts, objective_offset, "5-3 reduction", {.reductions = &five_three}, [&](const AnnotatedInstance& current) {
-            return timed(timings.five_three, [&] { return try_five_three_reduction(current); });
-        });
-        int propagated_cuts = 0;
-        apply_reduction(instance, lifts, objective_offset, "cut propagation", {.reductions = &propagated_cuts}, [&](const AnnotatedInstance& current) {
-            return timed(timings.cut_propagation, [&] { return try_cut_propagation(current); });
-        });
-        if (three_two == 0 && five_three == 0 && propagated_cuts == 0)
-            break;
-        counts.three_two += three_two;
-        counts.five_three += five_three;
-        while (auto next = timed(timings.cherry, [&] { return try_cherry_picking(instance); })) {
-            require_common_leaf_count(next->instance, "post-cut cherry picking");
-            const int before = instance.trees.front().leaves();
-            lifts.push_back(std::move(next->lift));
-            instance = std::move(next->instance);
-            counts.cherry += before - instance.trees.front().leaves();
-        }
-    }
-    return counts;
-}
-
-class PresolveRoundRunner {
-public:
-    PresolveRoundRunner(
-        AnnotatedInstance& instance,
-        std::vector<Lift>& lifts,
-        int& objective_offset,
-        PresolveTimings& timings,
-        PresolveRoundStats& round,
-        SolveContext& context
-    ) : instance_(instance),
-        lifts_(lifts),
-        objective_offset_(objective_offset),
-        timings_(timings),
-        round_(round),
-        context_(context) {}
-
-    void apply_pre_cluster() {
-        if (has_non_unknown_edge_states(instance_))
-            return;
-        auto pre = apply_pre_cluster_reductions(instance_, timings_);
-        round_.cherry += pre.cherry;
-        round_.chain += pre.chain;
-        lifts_.insert(
-            lifts_.end(),
-            std::make_move_iterator(pre.lifts.begin()),
-            std::make_move_iterator(pre.lifts.end())
-        );
-    }
-
-    // Returns whether a cluster was reduced, so that another round may help.
-    [[nodiscard]] bool apply_clusters_and_cuts() {
-        const bool clean = !has_non_unknown_edge_states(instance_);
-        if (instance_.trees.size() != 2)
-            return clean && apply_normal_cluster();
-        if (has_edge_state(instance_, EdgeState::FORCED))
-            return false;
-        // The cut-aware reduction also finds every normal cluster. Look for
-        // clusters before cutting edges, since cuts can destroy them.
-        if (clean && apply_cut_aware_cluster())
-            return true;
-        apply_post_cut();
-        if (!apply_cut_aware_cluster())
-            return false;
-        apply_post_cut();
-        return true;
-    }
-
-private:
-    void apply_post_cut() {
-        round_.add_post_cut_counts(apply_post_cut_cherry(instance_, lifts_, objective_offset_, timings_));
-    }
-
-    [[nodiscard]] bool apply_normal_cluster() {
-        return apply_cluster("cluster reduction", timings_.cluster, [&](const AnnotatedInstance& current) {
-            return try_cluster_reduction(current, context_, objective_offset_);
-        });
-    }
-
-    [[nodiscard]] bool apply_cut_aware_cluster() {
-        return apply_cluster("cut-aware cluster reduction", timings_.cut_aware_cluster, [&](const AnnotatedInstance& current) {
-            return try_cut_aware_cluster_reduction(current, context_, objective_offset_);
-        });
-    }
-
-    template <class Reducer>
-    [[nodiscard]] bool apply_cluster(
-        const std::string_view name,
-        double& cluster_seconds,
-        Reducer&& reducer
-    ) {
-        const int before = instance_.trees.front().leaves();
-        double subinstance_seconds = 0.0;
-        const bool used = timed(cluster_seconds, [&] {
-            return apply_reduction(instance_, lifts_, objective_offset_, name, {
-                .reductions = &round_.cluster,
-                .subinstances = &round_.subinstances,
-                .largest_subinstance = &round_.largest_subinstance,
-                .subinstance_seconds = &subinstance_seconds,
-            }, [&](const AnnotatedInstance& current) {
-                context_.check_timeout();
-                return std::forward<Reducer>(reducer)(current);
-            });
-        });
-        timings_.subinstances += subinstance_seconds;
-        if (used)
-            round_.cluster = before - instance_.trees.front().leaves();
-        return used;
-    }
-
-    AnnotatedInstance& instance_;
-    std::vector<Lift>& lifts_;
-    int& objective_offset_;
-    PresolveTimings& timings_;
-    PresolveRoundStats& round_;
-    SolveContext& context_;
-};
-
-[[nodiscard]] Result apply_lifts(Result result, std::vector<Lift>& lifts) {
-    for (int i = static_cast<int>(lifts.size()) - 1; i >= 0; --i)
-        result = lifts[i](std::move(result));
-    return result;
-}
-
-[[nodiscard]] std::string presolve_row(
-    const double seconds,
-    const std::string_view round,
-    const int leaves,
-    const int dualbound,
-    const int cherry,
-    const int chain,
-    const std::optional<int> three_two,
-    const std::optional<int> five_three,
-    const int cluster,
-    const int subinstances,
-    const int largest_subinstance,
-    const bool show_reductions = true
-) {
-    const auto reduction_field = [&](const int width, const int value) {
-        return show_reductions ? std::format("{:>{}}", value, width) : std::format("{:>{}}", "n/a", width);
-    };
-    const std::string three_two_field = show_reductions && three_two.has_value()
-        ? std::format("{:>3}", *three_two)
-        : std::format("{:>3}", "n/a");
-    const std::string five_three_field = show_reductions && five_three.has_value()
-        ? std::format("{:>3}", *five_three)
-        : std::format("{:>3}", "n/a");
-    return std::format(
-        "presolve: {:5.1f}s | {:>5} | {:>6} | {:>9} | {} | {} | {} | {} | {} | {} | {}",
-        seconds,
-        round,
-        leaves,
-        dualbound,
-        reduction_field(6, cherry),
-        reduction_field(5, chain),
-        three_two_field,
-        five_three_field,
-        reduction_field(7, cluster),
-        reduction_field(4, subinstances),
-        reduction_field(6, largest_subinstance)
-    );
-}
-
-void log_presolve_round(
-    const LogLevel log_level,
-    int& presolve_round,
-    const Clock::time_point presolve_start,
-    const AnnotatedInstance& instance,
-    const int objective_offset,
-    const PresolveRoundStats& round
-) {
-    if (!logging::enabled(log_level) || !round.has_progress())
-        return;
-
-    ++presolve_round;
-    if (presolve_round % constants::presolve_header_repeat_rounds == 0)
-        logging::line(kPresolveHeader);
-    logging::line(presolve_row(
-        std::chrono::duration<double>(Clock::now() - presolve_start).count(),
-        std::format("{}", presolve_round),
-        instance.trees.front().leaves(),
-        objective_offset,
-        round.cherry,
-        round.chain,
-        round.three_two,
-        round.five_three,
-        round.cluster,
-        round.subinstances,
-        round.largest_subinstance
-    ));
-}
-
 } // namespace
 
 SolveContext::SolveContext(const SolveOptions& options)
@@ -644,7 +283,6 @@ bool SolveContext::subsolve_deadline_expired(const std::optional<Clock::time_poi
 
 std::optional<Result> SolveContext::try_heuristic_colgen(
     const AnnotatedInstance& instance,
-    std::vector<Lift>& lifts,
     const int objective_offset
 ) {
 #if MAFFE_HAVE_CONICBUNDLE
@@ -710,7 +348,7 @@ std::optional<Result> SolveContext::try_heuristic_colgen(
                         static_cast<int>(exact_result.partition.size()) + objective_offset
                     );
                 }
-                return apply_lifts(std::move(exact_result), lifts);
+                return exact_result;
             }
             if (logging::enabled(log_level_)) {
                 logging::line(
@@ -743,106 +381,57 @@ std::optional<Result> SolveContext::try_heuristic_colgen(
             " reason=no-time-for-normal-solver"
         );
     }
-    return apply_lifts(std::move(heuristic_result), lifts);
+    return heuristic_result;
 #else
     (void)instance;
-    (void)lifts;
     (void)objective_offset;
     return std::nullopt;
 #endif
 }
 
 Result SolveContext::solve(AnnotatedInstance instance) {
-    std::vector<Lift> lifts;
-    int objective_offset = 0;
-    int presolve_round = 0;
-    PresolveTimings timings;
-    const int initial_leaves = instance.trees.front().leaves();
-    const auto presolve_start = Clock::now();
-
-    if (logging::enabled(log_level_)) {
-        logging::line(kPresolveHeader);
-        logging::line(presolve_row(0.0, "0", initial_leaves, objective_offset, 0, 0, std::nullopt, std::nullopt, 0, 0, 0, false));
-    }
-
-    while (true) {
-        try {
-            check_timeout();
-            if (const auto trivial = solve_trivial(instance))
-                return apply_lifts(*trivial, lifts);
-            active_problem_leaves_ = instance.trees.front().leaves();
-
-            PresolveRoundStats round;
-            PresolveRoundRunner runner(instance, lifts, objective_offset, timings, round, *this);
-            runner.apply_pre_cluster();
-            active_problem_leaves_ = instance.trees.front().leaves();
-            const bool used_cluster = runner.apply_clusters_and_cuts();
-            log_presolve_round(log_level_, presolve_round, presolve_start, instance, objective_offset, round);
-            if (!used_cluster)
-                break;
-        } catch (const SubsolveTimeout&) {
-            break;
-        }
-    }
-
-    if (logging::enabled(log_level_)) {
-        const int removed = initial_leaves - instance.trees.front().leaves();
-        const double reduction_pct =
-            initial_leaves > 0 ? 100.0 * static_cast<double>(removed) / static_cast<double>(initial_leaves) : 0.0;
-        const double seconds = std::chrono::duration<double>(Clock::now() - presolve_start).count();
-        logging::line("presolve: summary");
-        logging::line(std::format("presolve:   total      {:.1f}s   rounds={}", seconds, presolve_round));
-        logging::line(std::format("presolve:   dualbound  {}", objective_offset));
-        logging::line(std::format(
-            "presolve:   leaves     {} -> {} removed={} ({:.1f}%)",
-            initial_leaves,
-            instance.trees.front().leaves(),
-            removed,
-            reduction_pct
-        ));
-        logging::line(std::format(
-            "presolve:   simple     cherry={:.3f}s chain={:.3f}s 3-2={:.3f}s 5-3={:.3f}s cuts={:.3f}s",
-            timings.cherry,
-            timings.chain,
-            timings.three_two,
-            timings.five_three,
-            timings.cut_propagation
-        ));
-        logging::line(std::format(
-            "presolve:   cluster    normal={:.3f}s cut-aware={:.3f}s",
-            timings.cluster,
-            timings.cut_aware_cluster
-        ));
-        logging::line(std::format(
-            "presolve:   subsolves  {:.3f}s   included in cluster times",
-            timings.subinstances
-        ));
-    }
-
-    if (auto heuristic_result = try_heuristic_colgen(instance, lifts, objective_offset))
-        return *heuristic_result;
-
-    Result result;
+    detail::Presolver presolver(std::move(instance), *this, 0);
+    presolver.log_header();
     try {
-        result = solve_exact(
-            instance,
+        while (true) {
+            check_timeout();
+            if (const auto trivial = solve_trivial(presolver.instance()))
+                return presolver.lift(*trivial);
+            active_problem_leaves_ = presolver.leaves();
+            const std::optional<detail::Rule> rule = presolver.step();
+            if (!rule.has_value())
+                break;
+            if (*rule == detail::Rule::CLUSTER)
+                presolver.log_progress();
+        }
+    } catch (const SubsolveTimeout&) {
+        // Continue with the reductions found so far.
+    }
+    presolver.log_progress();
+    presolver.log_summary();
+
+    const AnnotatedInstance& reduced = presolver.instance();
+    if (auto heuristic_result = try_heuristic_colgen(reduced, presolver.objective_offset()))
+        return presolver.lift(std::move(*heuristic_result));
+
+    try {
+        return presolver.lift(solve_exact(
+            reduced,
             nullptr,
             nullptr,
             nullptr,
             true,
-            objective_offset,
+            presolver.objective_offset(),
             final_exact_deadline_,
             acceptable_factor_,
             acceptable_offset_,
             log_level_
-        );
+        ));
     } catch (const std::runtime_error&) {
         if (!deadline_expired(final_exact_deadline_))
             throw;
-        result = singleton_result(instance);
+        return presolver.lift(singleton_result(reduced));
     }
-    result = apply_lifts(std::move(result), lifts);
-    return result;
 }
 
 Result SolveContext::solve_residual(
@@ -855,46 +444,41 @@ Result SolveContext::solve_residual(
     if (generated_columns != nullptr)
         generated_columns->clear();
 
-    // Reduce two-tree subinstances like the whole instance: cutting edges inside
-    // a cluster can split it into much smaller ones.
-    std::vector<Lift> lifts;
-    int local_objective_offset = objective_offset;
-    PresolveTimings timings;
-    PresolveRoundStats round;
-    PresolveRoundRunner runner(instance, lifts, local_objective_offset, timings, round, *this);
-    while (true) {
-        if (const auto trivial = solve_trivial(instance))
-            return apply_lifts(*trivial, lifts);
-        runner.apply_pre_cluster();
-        if (instance.trees.size() != 2 || !runner.apply_clusters_and_cuts())
-            break;
-    }
-    const bool reductions_changed_instance = !lifts.empty() || local_objective_offset != objective_offset;
-    const auto* exact_seed_columns = reductions_changed_instance ? nullptr : seed_columns;
-    const auto* exact_initial_solution = reductions_changed_instance ? nullptr : initial_solution;
-    auto* exact_generated_columns = reductions_changed_instance ? nullptr : generated_columns;
+    // Reduce subinstances like the whole instance: cutting edges inside a
+    // cluster can split it into much smaller ones.
+    detail::Presolver presolver(std::move(instance), *this, objective_offset);
+    do {
+        if (const auto trivial = solve_trivial(presolver.instance()))
+            return presolver.lift(*trivial);
+    } while (presolver.step().has_value());
+
+    const AnnotatedInstance& reduced = presolver.instance();
+    // Columns and solutions refer to the original leaves.
+    const auto* exact_seed_columns = presolver.changed() ? nullptr : seed_columns;
+    const auto* exact_initial_solution = presolver.changed() ? nullptr : initial_solution;
+    auto* exact_generated_columns = presolver.changed() ? nullptr : generated_columns;
     const LogLevel residual_log_level =
         logging::enabled(log_level_, LogLevel::VERBOSE) &&
-            instance.trees.front().leaves() > constants::verbose_residual_solve_leaves
+            presolver.leaves() > constants::verbose_residual_solve_leaves
         ? LogLevel::VERBOSE
         : LogLevel::QUIET;
-    const auto local_deadline = residual_deadline(instance);
+    const auto local_deadline = residual_deadline(reduced);
     try {
-        return apply_lifts(solve_exact(
-            instance,
+        return presolver.lift(solve_exact(
+            reduced,
             exact_seed_columns,
             exact_generated_columns,
             exact_initial_solution,
             local_deadline.has_value(),
-            local_objective_offset,
+            presolver.objective_offset(),
             local_deadline,
             1.0,
             0,
             residual_log_level
-        ), lifts);
+        ));
     } catch (const std::runtime_error& ex) {
         if (subsolve_deadline_expired(local_deadline))
-            return apply_lifts(singleton_result(instance), lifts);
+            return presolver.lift(singleton_result(reduced));
         throw;
     }
 }

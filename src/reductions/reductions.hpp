@@ -54,7 +54,6 @@ private:
     ) const;
     [[nodiscard]] std::optional<Result> try_heuristic_colgen(
         const AnnotatedInstance& instance,
-        std::vector<Lift>& lifts,
         int objective_offset
     );
 

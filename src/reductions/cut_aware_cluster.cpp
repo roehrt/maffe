@@ -9,73 +9,21 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
-#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <format>
-#include <functional>
 #include <iterator>
-#include <limits>
 #include <numeric>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <stdexcept>
-#include <unordered_set>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 namespace maffe::detail {
 namespace {
-
-using Clock = std::chrono::steady_clock;
-
-[[nodiscard]] int cut_aware_target_leaves(const int total_leaves) {
-    return std::min(constants::small_cut_aware_cluster_leaves, total_leaves - 2);
-}
-
-struct Interval {
-    int begin = 0;
-    int end = 0;
-
-    [[nodiscard]] bool operator==(const Interval &) const = default;
-};
-
-struct PartialChoice {
-    CutAwarePartialKind kind = CutAwarePartialKind::NONE;
-    int component = -1;
-    int node = -1;
-    int leaf_count = 0;
-    std::array<Interval, 2> intervals{};
-    int interval_count = 0;
-};
-
-struct ChoiceKey {
-    CutAwarePartialKind kind = CutAwarePartialKind::NONE;
-    int component = -1;
-    int node = -1;
-    std::array<Interval, 2> intervals{};
-    int interval_count = 0;
-
-    [[nodiscard]] bool operator==(const ChoiceKey &) const = default;
-};
-
-struct ChoiceKeyHash {
-    [[nodiscard]] std::size_t operator()(const ChoiceKey &key) const {
-        std::size_t hash = static_cast<std::size_t>(key.kind);
-        const auto mix = [&](const int value) {
-            hash ^= static_cast<std::size_t>(value) + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2);
-        };
-        mix(key.component);
-        mix(key.node);
-        mix(key.interval_count);
-        for (const auto [begin, end] : key.intervals) {
-            mix(begin);
-            mix(end);
-        }
-        return hash;
-    }
-};
 
 struct ComponentRange {
     int root = -1;
@@ -90,77 +38,13 @@ struct ForestInfo {
     std::vector<int> component_of_leaf;
     std::vector<int> subtree_begin;
     std::vector<int> subtree_end;
-    std::vector<int> component_order;
     std::vector<int> leaf_position;
     std::vector<int> leaf_order;
     std::vector<ComponentRange> components;
-    std::vector<std::vector<int>> component_nodes;
-    std::vector<std::vector<int>> component_leaves_by_label;
-    std::vector<PartialChoice> choices;
 };
 
-struct CutAwarePlan {
-    CutAwareCluster cluster;
-    std::array<ForestInfo, 2> info;
-};
-
-void normalize_components(std::vector<int> &components) {
-    std::ranges::sort(components);
-    components.erase(std::unique(components.begin(), components.end()), components.end());
-}
-
-void clear_partial(CutAwareRepresentation &representation) {
-    representation.partial_kind = CutAwarePartialKind::NONE;
-    representation.partial_component = -1;
-    representation.partial_node = -1;
-}
-
-[[nodiscard]] CutAwareRepresentation normalize_representation(
-    CutAwareRepresentation representation,
-    const ForestInfo &forest_info) {
-    if (representation.partial_kind != CutAwarePartialKind::NONE &&
-        representation.partial_component >= 0 &&
-        representation.partial_node >= 0) {
-        const auto &range = forest_info.components[representation.partial_component];
-        const bool partial_spans_component =
-            forest_info.subtree_begin[representation.partial_node] == range.begin &&
-            forest_info.subtree_end[representation.partial_node] == range.end;
-        if (!partial_spans_component) {
-            normalize_components(representation.components);
-            return representation;
-        }
-        if (representation.partial_kind == CutAwarePartialKind::BOTTOM)
-            representation.components.push_back(representation.partial_component);
-        clear_partial(representation);
-    }
-    normalize_components(representation.components);
-    return representation;
-}
-
-[[nodiscard]] CutAwareRepresentation complement_representation(
-    const CutAwareRepresentation &representation,
-    const ForestInfo &forest_info) {
-    CutAwareRepresentation normalized = normalize_representation(representation, forest_info);
-    CutAwareRepresentation complement;
-    if (normalized.partial_kind == CutAwarePartialKind::BOTTOM)
-        complement.partial_kind = CutAwarePartialKind::TOP;
-    else if (normalized.partial_kind == CutAwarePartialKind::TOP)
-        complement.partial_kind = CutAwarePartialKind::BOTTOM;
-    complement.partial_component = normalized.partial_component;
-    complement.partial_node = normalized.partial_node;
-
-    std::vector<char> used(forest_info.components.size(), 0);
-    for (const int component : normalized.components)
-        used[component] = 1;
-    if (normalized.partial_component >= 0)
-        used[normalized.partial_component] = 1;
-    for (int component = 0; component < static_cast<int>(forest_info.components.size()); ++component) {
-        if (!used[component])
-            complement.components.push_back(component);
-    }
-    return normalize_representation(std::move(complement), forest_info);
-}
-
+// Components of the forest (ignoring leafless ones) with their leaves laid out
+// contiguously in DFS order, so every subtree is an interval of leaf_order.
 [[nodiscard]] ForestInfo build_forest_info(const Tree &tree) {
     ForestInfo info{
         .children = tree_children(tree, CutHandling::EXCLUDE_CUT),
@@ -169,17 +53,13 @@ void clear_partial(CutAwareRepresentation &representation) {
         .component_of_leaf = std::vector<int>(tree.leaves(), -1),
         .subtree_begin = std::vector<int>(tree.vertices(), -1),
         .subtree_end = std::vector<int>(tree.vertices(), -1),
-        .component_order = std::vector<int>(tree.vertices(), -1),
         .leaf_position = std::vector<int>(tree.leaves(), -1),
         .leaf_order = {},
         .components = {},
-        .component_nodes = {},
-        .component_leaves_by_label = {},
-        .choices = {},
     };
 
-    const auto add_component = [&](this auto &&self, const int node, const int component, std::vector<int> &visited) -> void {
-        info.component_order[node] = static_cast<int>(visited.size());
+    std::vector<int> visited;
+    const auto add_component = [&](this auto &&self, const int node, const int component) -> void {
         visited.push_back(node);
         info.component_of_node[node] = component;
         info.subtree_begin[node] = static_cast<int>(info.leaf_order.size());
@@ -187,14 +67,12 @@ void clear_partial(CutAwareRepresentation &representation) {
             info.component_of_leaf[node] = component;
             info.leaf_position[node] = static_cast<int>(info.leaf_order.size());
             info.leaf_order.push_back(node);
-            info.subtree_end[node] = static_cast<int>(info.leaf_order.size());
-            return;
+        } else {
+            for (const int child : info.children[node]) {
+                if (child >= 0)
+                    self(child, component);
+            }
         }
-        const auto [left, right] = info.children[node];
-        if (left >= 0)
-            self(left, component, visited);
-        if (right >= 0)
-            self(right, component, visited);
         info.subtree_end[node] = static_cast<int>(info.leaf_order.size());
     };
 
@@ -203,13 +81,11 @@ void clear_partial(CutAwareRepresentation &representation) {
             continue;
         const int component = static_cast<int>(info.components.size());
         const int begin = static_cast<int>(info.leaf_order.size());
-        std::vector<int> visited;
-        add_component(node, component, visited);
+        visited.clear();
+        add_component(node, component);
         if (static_cast<int>(info.leaf_order.size()) == begin) {
-            for (const int v : visited) {
+            for (const int v : visited)
                 info.component_of_node[v] = -1;
-                info.component_order[v] = -1;
-            }
             continue;
         }
         info.components.push_back(ComponentRange{
@@ -217,374 +93,11 @@ void clear_partial(CutAwareRepresentation &representation) {
             .begin = begin,
             .end = static_cast<int>(info.leaf_order.size()),
         });
-        info.component_nodes.emplace_back(std::move(visited));
-        auto &leaves = info.component_leaves_by_label.emplace_back();
-        leaves.reserve(info.components.back().end - info.components.back().begin);
-        for (int pos = info.components.back().begin; pos < info.components.back().end; ++pos)
-            leaves.push_back(info.leaf_order[pos]);
-        std::ranges::sort(leaves);
     }
 
     if (static_cast<int>(info.leaf_order.size()) != tree.leaves())
         throw std::runtime_error("cut-aware cluster reduction lost leaves while building forest info");
-
-    info.choices.push_back(PartialChoice{});
-    std::unordered_set<ChoiceKey, ChoiceKeyHash> seen;
-    seen.insert(ChoiceKey{});
-    for (int node = 0; node < tree.vertices(); ++node) {
-        const int component = info.component_of_node[node];
-        if (component < 0)
-            continue;
-        const auto &range = info.components[component];
-        const int begin = info.subtree_begin[node];
-        const int end = info.subtree_end[node];
-        const int subtree_size = end - begin;
-        if (subtree_size <= 0)
-            continue;
-
-        if (node != range.root) {
-            const ChoiceKey key{
-                .kind = CutAwarePartialKind::BOTTOM,
-                .component = component,
-                .node = node,
-                .intervals = {{{begin, end}, {0, 0}}},
-                .interval_count = 1,
-            };
-            if (seen.insert(key).second) {
-                info.choices.push_back(PartialChoice{
-                    .kind = key.kind,
-                    .component = component,
-                    .node = node,
-                    .leaf_count = subtree_size,
-                    .intervals = key.intervals,
-                    .interval_count = key.interval_count,
-                });
-            }
-        }
-
-        const int top_size = (range.end - range.begin) - subtree_size;
-        if (top_size <= 0)
-            continue;
-        std::array<Interval, 2> intervals{};
-        int interval_count = 0;
-        if (range.begin < begin)
-            intervals[interval_count++] = {range.begin, begin};
-        if (end < range.end)
-            intervals[interval_count++] = {end, range.end};
-        const ChoiceKey key{
-            .kind = CutAwarePartialKind::TOP,
-            .component = component,
-            .node = node,
-            .intervals = intervals,
-            .interval_count = interval_count,
-        };
-        if (seen.insert(key).second) {
-            info.choices.push_back(PartialChoice{
-                .kind = key.kind,
-                .component = component,
-                .node = node,
-                .leaf_count = top_size,
-                .intervals = key.intervals,
-                .interval_count = key.interval_count,
-            });
-        }
-    }
-
-    std::ranges::stable_sort(
-        info.choices.begin() + 1,
-        info.choices.end(),
-        [](const PartialChoice &lhs, const PartialChoice &rhs) {
-            if (lhs.leaf_count != rhs.leaf_count)
-                return lhs.leaf_count < rhs.leaf_count;
-            if (lhs.kind != rhs.kind)
-                return lhs.kind < rhs.kind;
-            if (lhs.component != rhs.component)
-                return lhs.component < rhs.component;
-            return lhs.node < rhs.node;
-        });
     return info;
-}
-
-void add_interval(std::vector<Interval> &intervals, const int begin, const int end) {
-    if (begin < end)
-        intervals.push_back({begin, end});
-}
-
-void normalize_intervals(std::vector<Interval> &intervals) {
-    std::ranges::sort(intervals, [](const Interval lhs, const Interval rhs) {
-        if (lhs.begin != rhs.begin)
-            return lhs.begin < rhs.begin;
-        return lhs.end < rhs.end;
-    });
-    int out = 0;
-    for (const Interval interval : intervals) {
-        if (out == 0 || intervals[out - 1].end < interval.begin) {
-            intervals[out++] = interval;
-        } else {
-            intervals[out - 1].end = std::max(intervals[out - 1].end, interval.end);
-        }
-    }
-    intervals.resize(out);
-}
-
-template <class F>
-void for_each_representation_interval(
-    const ForestInfo &info,
-    const CutAwareRepresentation &representation,
-    F &&visit) {
-    for (const int component : representation.components) {
-        const auto &range = info.components[component];
-        visit(Interval{range.begin, range.end});
-    }
-    if (representation.partial_kind == CutAwarePartialKind::BOTTOM) {
-        visit(Interval{
-            info.subtree_begin[representation.partial_node],
-            info.subtree_end[representation.partial_node]});
-    } else if (representation.partial_kind == CutAwarePartialKind::TOP) {
-        const auto &range = info.components[representation.partial_component];
-        const int begin = info.subtree_begin[representation.partial_node];
-        const int end = info.subtree_end[representation.partial_node];
-        visit(Interval{range.begin, begin});
-        visit(Interval{end, range.end});
-    }
-}
-
-void append_representation_intervals(
-    const ForestInfo &info,
-    const CutAwareRepresentation &representation,
-    std::vector<Interval> &intervals) {
-    for_each_representation_interval(info, representation, [&](const Interval interval) {
-        add_interval(intervals, interval.begin, interval.end);
-    });
-}
-
-[[nodiscard]] int representation_leaf_count(
-    const ForestInfo &info,
-    const CutAwareRepresentation &representation) {
-    int leaf_count = 0;
-    for (const int component : representation.components)
-        leaf_count += info.components[component].end - info.components[component].begin;
-    if (representation.partial_kind == CutAwarePartialKind::NONE)
-        return leaf_count;
-
-    const int begin = info.subtree_begin[representation.partial_node];
-    const int end = info.subtree_end[representation.partial_node];
-    if (representation.partial_kind == CutAwarePartialKind::BOTTOM)
-        return leaf_count + end - begin;
-    const auto &range = info.components[representation.partial_component];
-    return leaf_count + (range.end - range.begin) - (end - begin);
-}
-
-template <class F>
-void for_each_representation_leaf(
-    const ForestInfo &info,
-    const CutAwareRepresentation &representation,
-    F &&visit) {
-    for_each_representation_interval(info, representation, [&](const Interval interval) {
-        const auto [begin, end] = interval;
-        for (int pos = begin; pos < end; ++pos)
-            visit(info.leaf_order[pos]);
-    });
-}
-
-void append_representation_leaves(
-    const ForestInfo &info,
-    const CutAwareRepresentation &representation,
-    std::vector<int> &leaves) {
-    for_each_representation_leaf(info, representation, [&](const int leaf) {
-        leaves.push_back(leaf);
-    });
-}
-
-[[nodiscard]] bool representation_matches_leaves(
-    const ForestInfo &info,
-    const CutAwareRepresentation &representation,
-    const std::vector<int> &expected_leaves,
-    std::vector<int> &mark,
-    const int stamp) {
-    if (representation_leaf_count(info, representation) != static_cast<int>(expected_leaves.size()))
-        return false;
-    if (static_cast<int>(mark.size()) != static_cast<int>(info.leaf_order.size()))
-        mark.assign(info.leaf_order.size(), 0);
-
-    int seen = 0;
-    bool valid = true;
-    for_each_representation_leaf(info, representation, [&](const int leaf) {
-        if (!valid)
-            return;
-        if (leaf < 0 || leaf >= static_cast<int>(mark.size()) || mark[leaf] == stamp) {
-            valid = false;
-            return;
-        }
-        mark[leaf] = stamp;
-        ++seen;
-    });
-    if (!valid || seen != static_cast<int>(expected_leaves.size()))
-        return false;
-    return std::ranges::all_of(expected_leaves, [&](const int leaf) {
-        return leaf >= 0 && leaf < static_cast<int>(mark.size()) && mark[leaf] == stamp;
-    });
-}
-
-struct SmallCandidate {
-    std::vector<int> leaves;
-    CutAwareRepresentation representation;
-    int leaf_count = 0;
-    std::uint64_t hash_a = 0;
-    std::uint64_t hash_b = 0;
-};
-
-[[nodiscard]] std::uint64_t mix_leaf_hash(std::uint64_t hash, const int leaf) {
-    const std::uint64_t value = static_cast<std::uint64_t>(leaf) + 0x9e3779b97f4a7c15ULL;
-    hash ^= value + (hash << 6) + (hash >> 2);
-    hash *= 0xbf58476d1ce4e5b9ULL;
-    return hash ^ (hash >> 31);
-}
-
-void set_leaf_fingerprint(SmallCandidate &candidate) {
-    candidate.leaf_count = static_cast<int>(candidate.leaves.size());
-    std::uint64_t hash_a = 0x243f6a8885a308d3ULL;
-    std::uint64_t hash_b = 0x13198a2e03707344ULL;
-    for (const int leaf : candidate.leaves) {
-        hash_a = mix_leaf_hash(hash_a, leaf);
-        hash_b = mix_leaf_hash(hash_b, leaf ^ 0x5bd1e995);
-    }
-    candidate.hash_a = hash_a;
-    candidate.hash_b = hash_b;
-}
-
-[[nodiscard]] int compare_leaf_set_key(const SmallCandidate &lhs, const SmallCandidate &rhs) {
-    if (lhs.leaf_count != rhs.leaf_count)
-        return lhs.leaf_count < rhs.leaf_count ? -1 : 1;
-    if (lhs.hash_a != rhs.hash_a)
-        return lhs.hash_a < rhs.hash_a ? -1 : 1;
-    if (lhs.hash_b != rhs.hash_b)
-        return lhs.hash_b < rhs.hash_b ? -1 : 1;
-    if (lhs.leaves == rhs.leaves)
-        return 0;
-    return lhs.leaves < rhs.leaves ? -1 : 1;
-}
-
-[[nodiscard]] bool same_leaf_set(const SmallCandidate &lhs, const SmallCandidate &rhs) {
-    return compare_leaf_set_key(lhs, rhs) == 0;
-}
-
-[[nodiscard]] int representation_rank(const CutAwareRepresentation &representation) {
-    int rank = static_cast<int>(representation.partial_kind);
-    rank *= 3;
-    if (!representation.components.empty())
-        rank = 0;
-    return rank;
-}
-
-void add_small_candidate(
-    const ForestInfo &info,
-    CutAwareRepresentation representation,
-    const int max_leaves,
-    std::vector<SmallCandidate> &candidates) {
-    std::vector<int> leaves;
-    leaves.reserve(max_leaves);
-    append_representation_leaves(info, representation, leaves);
-    if (leaves.size() < 2 || static_cast<int>(leaves.size()) > max_leaves)
-        return;
-    std::ranges::sort(leaves);
-    if (std::ranges::adjacent_find(leaves) != leaves.end())
-        return;
-    auto candidate = SmallCandidate{
-        .leaves = std::move(leaves),
-        .representation = std::move(representation),
-    };
-    set_leaf_fingerprint(candidate);
-    candidates.push_back(std::move(candidate));
-}
-
-void add_small_candidate_variants(
-    const ForestInfo &info,
-    const CutAwareRepresentation &representation,
-    const int leaf_count,
-    const int max_leaves,
-    std::vector<SmallCandidate> &candidates) {
-    const int total_leaves = static_cast<int>(info.leaf_order.size());
-    if (leaf_count >= 2 && leaf_count <= max_leaves)
-        add_small_candidate(info, representation, max_leaves, candidates);
-    const int complement_leaves = total_leaves - leaf_count;
-    if (complement_leaves >= 2 && complement_leaves <= max_leaves)
-        add_small_candidate(
-            info,
-            complement_representation(representation, info),
-            max_leaves,
-            candidates);
-}
-
-[[nodiscard]] std::vector<SmallCandidate> collect_small_candidates(
-    const ForestInfo &info,
-    const int max_leaves) {
-    std::vector<SmallCandidate> candidates;
-    for (int component = 0; component < static_cast<int>(info.components.size()); ++component) {
-        const auto &range = info.components[component];
-        const int leaf_count = range.end - range.begin;
-        CutAwareRepresentation representation;
-        representation.components.push_back(component);
-        add_small_candidate_variants(info, representation, leaf_count, max_leaves, candidates);
-    }
-    for (int i = 1; i < static_cast<int>(info.choices.size()); ++i) {
-        const auto &choice = info.choices[i];
-        const CutAwareRepresentation representation{
-            .partial_kind = choice.kind,
-            .partial_component = choice.component,
-            .partial_node = choice.node,
-            .components = {},
-        };
-        add_small_candidate_variants(info, representation, choice.leaf_count, max_leaves, candidates);
-    }
-
-    std::ranges::sort(candidates, [](const SmallCandidate &lhs, const SmallCandidate &rhs) {
-        const int key_cmp = compare_leaf_set_key(lhs, rhs);
-        if (key_cmp != 0)
-            return key_cmp < 0;
-        return representation_rank(lhs.representation) < representation_rank(rhs.representation);
-    });
-    candidates.erase(
-        std::unique(candidates.begin(), candidates.end(), [](const SmallCandidate &lhs, const SmallCandidate &rhs) {
-            return same_leaf_set(lhs, rhs);
-        }),
-        candidates.end());
-    return candidates;
-}
-
-[[nodiscard]] std::vector<SmallCandidate> collect_full_component_candidates(
-    const ForestInfo &info,
-    const int max_leaves) {
-    std::vector<SmallCandidate> candidates;
-    for (int component = 0; component < static_cast<int>(info.components.size()); ++component) {
-        const auto &range = info.components[component];
-        const int leaf_count = range.end - range.begin;
-        if (leaf_count < 2 || leaf_count > max_leaves)
-            continue;
-        CutAwareRepresentation representation;
-        representation.components.push_back(component);
-        auto candidate = SmallCandidate{
-            .leaves = info.component_leaves_by_label[component],
-            .representation = std::move(representation),
-        };
-        set_leaf_fingerprint(candidate);
-        candidates.push_back(std::move(candidate));
-    }
-    std::ranges::sort(candidates, [](const SmallCandidate &lhs, const SmallCandidate &rhs) {
-        return compare_leaf_set_key(lhs, rhs) < 0;
-    });
-    return candidates;
-}
-
-[[nodiscard]] bool better_small_cluster_size(
-    const int candidate,
-    const int best,
-    const int target) {
-    const bool candidate_large_enough = candidate >= target;
-    const bool best_large_enough = best >= target;
-    if (candidate_large_enough != best_large_enough)
-        return candidate_large_enough;
-    return candidate_large_enough ? candidate < best : candidate > best;
 }
 
 [[nodiscard]] int node_with_leaf_interval(
@@ -694,1103 +207,440 @@ void add_small_candidate_variants(
     return representation;
 }
 
-[[nodiscard]] std::optional<CutAwareCluster> find_small_direct_cluster(
-    const std::array<ForestInfo, 2> &info,
-    const int target_leaves) {
-    const std::vector<SmallCandidate> first = collect_small_candidates(info[0], target_leaves);
-    const std::vector<SmallCandidate> second = collect_small_candidates(info[1], target_leaves);
-    std::optional<CutAwareCluster> best;
-    const auto consider = [&](const SmallCandidate &candidate,
-                              CutAwareRepresentation first_representation,
-                              CutAwareRepresentation second_representation) {
-        const int size = candidate.leaf_count;
-        if (best.has_value() && !better_small_cluster_size(size, static_cast<int>(best->leaves.size()), target_leaves))
-            return;
-        best = CutAwareCluster{
-            .leaves = candidate.leaves,
-            .representation = {std::move(first_representation), std::move(second_representation)},
-        };
-    };
-    int i = 0;
-    int j = 0;
-    while (i < static_cast<int>(first.size()) && j < static_cast<int>(second.size())) {
-        const int key_cmp = compare_leaf_set_key(first[i], second[j]);
-        if (key_cmp < 0) {
-            ++i;
-            continue;
-        }
-        if (key_cmp > 0) {
-            ++j;
-            continue;
-        }
-        const int size = first[i].leaf_count;
-        if (!best.has_value() || better_small_cluster_size(size, static_cast<int>(best->leaves.size()), target_leaves)) {
-            consider(first[i], first[i].representation, second[j].representation);
-            if (size == target_leaves)
-                return best;
-        }
-        ++i;
-        ++j;
-    }
-    for (const SmallCandidate &candidate : first) {
-        if (best.has_value() &&
-            !better_small_cluster_size(candidate.leaf_count, static_cast<int>(best->leaves.size()), target_leaves))
-            continue;
-        if (auto representation = representation_for_leaf_set(info[1], candidate.leaves)) {
-            consider(candidate, candidate.representation, std::move(*representation));
-            if (candidate.leaf_count == target_leaves)
-                return best;
-        }
-    }
-    for (const SmallCandidate &candidate : second) {
-        if (best.has_value() &&
-            !better_small_cluster_size(candidate.leaf_count, static_cast<int>(best->leaves.size()), target_leaves))
-            continue;
-        if (auto representation = representation_for_leaf_set(info[0], candidate.leaves)) {
-            consider(candidate, std::move(*representation), candidate.representation);
-            if (candidate.leaf_count == target_leaves)
-                return best;
-        }
-    }
-    return best;
-}
-
-[[nodiscard]] bool full_component_cluster(const CutAwareCluster &cluster) {
-    return std::ranges::all_of(cluster.representation, [](const CutAwareRepresentation &representation) {
-        return representation.partial_kind == CutAwarePartialKind::NONE &&
-               representation.components.size() == 1;
-    });
-}
-
-struct FullComponentMatch {
-    std::vector<int> leaves;
-    std::array<int, 2> component{-1, -1};
-};
-
-[[nodiscard]] std::vector<FullComponentMatch> find_full_component_matches(
-    const std::array<ForestInfo, 2> &info,
-    const int max_leaves) {
-    const std::vector<SmallCandidate> first = collect_full_component_candidates(info[0], max_leaves);
-    const std::vector<SmallCandidate> second = collect_full_component_candidates(info[1], max_leaves);
-
-    std::vector<FullComponentMatch> matches;
-    int i = 0;
-    int j = 0;
-    while (i < static_cast<int>(first.size()) && j < static_cast<int>(second.size())) {
-        const int key_cmp = compare_leaf_set_key(first[i], second[j]);
-        if (key_cmp < 0) {
-            ++i;
-            continue;
-        }
-        if (key_cmp > 0) {
-            ++j;
-            continue;
-        }
-        matches.push_back(FullComponentMatch{
-            .leaves = first[i].leaves,
-            .component = {first[i].representation.components.front(), second[j].representation.components.front()},
-        });
-        ++i;
-        ++j;
-    }
-    return matches;
-}
-
-class ClosureSearch {
+// Generalized clusters are small cuts of the union graph U of both forests:
+// glue the forests at their common leaves and keep every uncut tree edge. A
+// leaf set X is a generalized cluster iff it is the leaf set of a union of
+// components of U - S, where S holds at most one edge of each forest. Every
+// cluster is therefore a union of atoms:
+//   * a connected component of U (S empty),
+//   * one side of a bridge of U (|S| = 1),
+//   * one side of a cut pair {e0, e1} with e0 in F0 and e1 in F1 (|S| = 2),
+//   * the part between a bridge of F0 and a bridge of F1, or the rest.
+// Bridges and cut pairs come from XOR labels on a DFS forest of U: every back
+// edge gets a random label, every tree edge the XOR of the back edges covering
+// it. Bridges are the edges with label 0, and two edges form a cut pair iff
+// their labels agree. The edges of one label class are tree edges on a single
+// root path plus at most one back edge covering all of them, so each side of a
+// cut pair is a DFS subtree or the difference of two nested DFS subtrees.
+// Labels can collide with negligible probability; every chosen candidate is
+// verified against both forests before it is returned.
+class UnionGraphClusters {
   public:
-    explicit ClosureSearch(
-        const AnnotatedInstance &instance,
-        const SolveContext *context = nullptr,
-        const std::optional<int> preferred_seed_side_leaves = std::nullopt)
-        : instance_(instance),
-          context_(context),
-          preferred_seed_side_leaves_(preferred_seed_side_leaves),
-          search_start_(Clock::now()),
-          total_leaves_(instance.trees.front().leaves()),
-          info_{build_forest_info(instance.trees[0]), build_forest_info(instance.trees[1])},
-          selected_{std::vector<char>(total_leaves_, 0), std::vector<char>(total_leaves_, 0)},
-          component_touched_{
-              std::vector<int>(static_cast<int>(info_[0].components.size()), 0),
-              std::vector<int>(static_cast<int>(info_[1].components.size()), 0)},
-          first_leaf_{
-              std::vector<int>(static_cast<int>(info_[0].components.size()), -1),
-              std::vector<int>(static_cast<int>(info_[1].components.size()), -1)},
-          node_touched_{
-              std::vector<int>(instance.trees[0].vertices(), 0),
-              std::vector<int>(instance.trees[1].vertices(), 0)},
-          best_zero_node_{
-              std::vector<int>(static_cast<int>(info_[0].components.size()), -1),
-              std::vector<int>(static_cast<int>(info_[1].components.size()), -1)},
-          best_zero_size_{
-              std::vector<int>(static_cast<int>(info_[0].components.size()), 0),
-              std::vector<int>(static_cast<int>(info_[1].components.size()), 0)} {
-        for (int side = 0; side < 2; ++side) {
-            selected_leaves_[side].reserve(total_leaves_);
-            touched_nodes_[side].reserve(instance_.trees[side].vertices());
-            touched_components_[side].reserve(info_[side].components.size());
+    UnionGraphClusters(const AnnotatedInstance &instance, const std::array<ForestInfo, 2> &info)
+        : info_(info), leaves_(instance.trees.front().leaves()) {
+        build_graph(instance);
+        run_dfs();
+        collect_candidates();
+        // Each cut appears once per side; keep only its smaller side (both
+        // sides when they tie), so a candidate is the side the reduction solves.
+        std::erase_if(candidates_, [&](const Candidate &candidate) {
+            return 2 * candidate.size > leaves_;
+        });
+        std::ranges::sort(candidates_, [](const Candidate &lhs, const Candidate &rhs) {
+            return std::tie(lhs.size, lhs.outer, lhs.inner, lhs.complement) <
+                   std::tie(rhs.size, rhs.outer, rhs.inner, rhs.complement);
+        });
+    }
+
+    // The smallest cluster, as its smaller side.
+    [[nodiscard]] std::optional<CutAwareCluster> smallest_cluster() const {
+        std::optional<CutAwareCluster> found;
+        for_each_cluster_leaf_set([&](std::vector<int> leaves) {
+            found = verified_cluster(std::move(leaves));
+            return found.has_value();
+        });
+        return found;
+    }
+
+    // Pairwise disjoint clusters with at most max_leaves leaves, smallest
+    // first, that can all be reduced at once: reducing them one after another
+    // never changes the subinstances of the later ones. A cluster's subinstance
+    // (with and without placeholder) stays the same as long as its partial
+    // component in each forest keeps a leaf outside it that no earlier cluster
+    // claims, so the edge separating it survives.
+    [[nodiscard]] std::vector<CutAwareCluster> independent_small_clusters(const int max_leaves) const {
+        std::vector<CutAwareCluster> clusters;
+        std::vector<char> claimed(leaves_, 0);
+        std::array<std::vector<int>, 2> unclaimed;
+        for (int forest = 0; forest < 2; ++forest) {
+            for (const ComponentRange &range : info_[forest].components)
+                unclaimed[forest].push_back(range.end - range.begin);
         }
-    }
-
-    [[nodiscard]] std::optional<CutAwareCluster> best_cluster() {
-        check_timeout();
-        consider_whole_component_clusters();
-        if (has_optimal_target_cluster())
-            return finalize_best();
-        const int seed_side =
-            static_cast<int>(info_[0].components.size() + info_[0].choices.size()) <=
-                    static_cast<int>(info_[1].components.size() + info_[1].choices.size())
-                ? 0
-                : 1;
-        const int preferred_seed_limit = cut_aware_seed_limit();
-        const std::vector<Seed> seeds = ordered_seeds(seed_side, preferred_seed_limit);
-        std::vector<char> skip_seed(seeds.size(), 0);
-        const auto scan_seeds = [&](const bool preferred) {
-            for (int i = 0; i < static_cast<int>(seeds.size()); ++i) {
-                check_timeout();
-                if (search_budget_exhausted())
-                    return true;
-                const Seed &seed = seeds[i];
-                if (skip_seed[i])
+        const auto try_add = [&](std::vector<int> leaves) {
+            if (std::ranges::any_of(leaves, [&](const int leaf) { return claimed[leaf] != 0; }))
+                return;
+            std::optional<CutAwareCluster> cluster = verified_cluster(std::move(leaves));
+            if (!cluster.has_value())
+                return;
+            for (int forest = 0; forest < 2; ++forest) {
+                const int component = cluster->representation[forest].partial_component;
+                if (component < 0)
                     continue;
-                if (seed.lower_bound < 2 || seed.lower_bound > total_leaves_ - 2)
-                    continue;
-                if (pruned_by_best(seed.lower_bound))
-                    continue;
-                if (seed.preferred != preferred)
-                    continue;
-                clear_selected();
-                set_selected_seed(seed_side, seed);
-                const auto cluster = close_from_seed(seed_side);
-                if (cluster.has_value()) {
-                    mark_seeds_dominated_by_closed_cluster(seed_side, seeds, skip_seed, i, *cluster);
-                    if (preferred && preferred_seed_side_leaves_.has_value())
-                        return true;
-                }
-                if (has_optimal_target_cluster())
-                    return true;
+                const auto inside = std::ranges::count_if(cluster->leaves, [&](const int leaf) {
+                    return info_[forest].component_of_leaf[leaf] == component;
+                });
+                if (unclaimed[forest][component] - inside < 1)
+                    return;
             }
-            return false;
+            for (const int leaf : cluster->leaves) {
+                claimed[leaf] = 1;
+                for (int forest = 0; forest < 2; ++forest)
+                    --unclaimed[forest][info_[forest].component_of_leaf[leaf]];
+            }
+            clusters.push_back(std::move(*cluster));
         };
-        if (!scan_seeds(true) && !best_.has_value())
-            scan_seeds(false);
-        return finalize_best();
-    }
-
-    [[nodiscard]] std::optional<CutAwareCluster> best_small_direct_cluster() const {
-        check_timeout();
-        return find_small_direct_cluster(info_, target_cluster_leaves());
-    }
-
-    [[nodiscard]] std::array<ForestInfo, 2> take_info() && {
-        return std::move(info_);
+        for_each_cluster_leaf_set([&](std::vector<int> leaves) {
+            if (static_cast<int>(leaves.size()) > max_leaves)
+                return true;
+            try_add(std::move(leaves));
+            return false;
+        });
+        return clusters;
     }
 
   private:
-    struct Completion {
-        std::vector<int> leaves;
-        int leaf_count = 0;
-        bool inverted = false;
-        CutAwareRepresentation representation;
-        CutAwareRepresentation inverse_representation;
-    };
-
-    enum class SeedKind : std::uint8_t {
-        COMPONENT,
-        CHOICE,
-    };
-
-    struct Seed {
-        SeedKind kind = SeedKind::COMPONENT;
-        int index = -1;
-        int lower_bound = 0;
-        std::array<Interval, 2> intervals{};
-        int interval_count = 0;
-        bool preferred = false;
-    };
-
-    const AnnotatedInstance &instance_;
-    const SolveContext *context_ = nullptr;
-    std::optional<int> preferred_seed_side_leaves_;
-    Clock::time_point search_start_;
-    int total_leaves_ = 0;
-    std::array<ForestInfo, 2> info_;
-    std::optional<CutAwareCluster> best_;
-    std::array<std::vector<char>, 2> selected_;
-    std::array<std::vector<int>, 2> selected_leaves_;
-    std::array<bool, 2> selected_inverted_{false, false};
-    std::array<std::vector<int>, 2> component_touched_;
-    std::array<std::vector<int>, 2> first_leaf_;
-    std::array<std::vector<int>, 2> node_touched_;
-    std::array<std::vector<int>, 2> touched_components_;
-    std::array<std::vector<int>, 2> touched_nodes_;
-    std::array<std::vector<int>, 2> best_zero_node_;
-    std::array<std::vector<int>, 2> best_zero_size_;
-    std::array<bool, 2> dense_work_dirty_{false, false};
-    mutable std::vector<int> representation_mark_;
-    mutable int representation_stamp_ = 0;
-    [[maybe_unused]] mutable int budget_check_skip_ = 0;
-    [[maybe_unused]] mutable bool budget_exhausted_ = false;
-
-    [[nodiscard]] int target_cluster_leaves() const {
-        return cut_aware_target_leaves(total_leaves_);
-    }
-
-    [[nodiscard]] int cut_aware_seed_limit() const {
-        int limit = preferred_seed_side_leaves_.value_or(constants::cut_aware_preferred_seed_side_limit);
-        return std::min(limit, total_leaves_ - 2);
-    }
-
-    [[nodiscard]] bool preferred_seed_size(const int leaf_count, const int preferred_seed_limit) const {
-        return leaf_count <= preferred_seed_limit || total_leaves_ - leaf_count <= preferred_seed_limit;
-    }
-
-    void check_timeout() const {
-        if (context_ != nullptr)
-            context_->check_timeout();
-    }
-
-    [[nodiscard]] bool search_budget_exhausted() const {
-#if MAFFE_COMPETITION_HEURISTIC_BUILD
-        if (budget_exhausted_)
-            return true;
-        if (budget_check_skip_ > 0) {
-            --budget_check_skip_;
-            return false;
+    // Possible clusters by increasing size until visit returns true: the
+    // candidates, with the two-leaf unions of single-leaf atoms among size 2.
+    template <class Visit>
+    void for_each_cluster_leaf_set(Visit &&visit) const {
+        bool tried_pair = false;
+        for (const Candidate &candidate : candidates_) {
+            if (!tried_pair && candidate.size > 2) {
+                tried_pair = true;
+                if (auto pair = best_union_of_single_leaf_atoms(); pair.has_value() && visit(std::move(pair->leaves)))
+                    return;
+            }
+            if (visit(materialize(candidate)))
+                return;
         }
-        budget_check_skip_ = constants::competition_cut_aware_budget_check_interval - 1;
-        budget_exhausted_ = std::chrono::duration<double>(Clock::now() - search_start_).count() >=
-            constants::competition_cut_aware_search_seconds;
-        return budget_exhausted_;
-#else
-        return false;
-#endif
+        if (!tried_pair) {
+            if (auto pair = best_union_of_single_leaf_atoms())
+                visit(std::move(pair->leaves));
+        }
     }
 
-    [[nodiscard]] bool better_size(const int candidate, const int best) const {
-        const int target = target_cluster_leaves();
-        const bool candidate_large_enough = candidate >= target;
-        const bool best_large_enough = best >= target;
-        if (candidate_large_enough != best_large_enough)
-            return candidate_large_enough;
-        return candidate_large_enough ? candidate < best : candidate > best;
+    // X = (subtree(outer) - subtree(inner)), or its complement within the DFS
+    // tree of `root` when `complement` is set. inner = -1 means no hole.
+    // Removed edges: none (a component of U), one of a single forest, or one of each.
+    enum class Cut : std::uint8_t {
+        NONE,
+        FIRST,
+        SECOND,
+        BOTH,
+    };
+
+    struct Candidate {
+        int root = -1;
+        int outer = -1;
+        int inner = -1;
+        bool complement = false;
+        int size = 0;
+        Cut cut = Cut::NONE;
+    };
+
+    struct Edge {
+        int u = -1;
+        int v = -1;
+        int forest = 0;
+    };
+
+    [[nodiscard]] int vertex_id(const int forest, const int node) const {
+        return forest == 0 || node < leaves_ ? node : node + leaves_ - 1;
     }
 
-    [[nodiscard]] bool pruned_by_best(const int lower_bound) const {
-        return best_.has_value() &&
-               static_cast<int>(best_->leaves.size()) >= target_cluster_leaves() &&
-               lower_bound >= static_cast<int>(best_->leaves.size());
+    void build_graph(const AnnotatedInstance &instance) {
+        const int vertices = 3 * leaves_ - 2;
+        for (int forest = 0; forest < 2; ++forest) {
+            const Tree &tree = instance.trees[forest];
+            for (int child = 0; child < tree.vertices(); ++child) {
+                if (tree.parent[child] < 0 || tree.edge_state[child] == EdgeState::CUT)
+                    continue;
+                edges_.push_back(Edge{
+                    .u = vertex_id(forest, child),
+                    .v = vertex_id(forest, tree.parent[child]),
+                    .forest = forest,
+                });
+            }
+        }
+        adjacency_begin_.assign(vertices + 1, 0);
+        for (const Edge &edge : edges_) {
+            ++adjacency_begin_[edge.u + 1];
+            ++adjacency_begin_[edge.v + 1];
+        }
+        std::partial_sum(adjacency_begin_.begin(), adjacency_begin_.end(), adjacency_begin_.begin());
+        adjacency_.resize(2 * edges_.size());
+        std::vector<int> fill(adjacency_begin_.begin(), adjacency_begin_.end() - 1);
+        for (int e = 0; e < static_cast<int>(edges_.size()); ++e) {
+            adjacency_[fill[edges_[e].u]++] = e;
+            adjacency_[fill[edges_[e].v]++] = e;
+        }
     }
 
-    [[nodiscard]] bool has_optimal_target_cluster() const {
-        return best_.has_value() && static_cast<int>(best_->leaves.size()) == target_cluster_leaves();
+    void run_dfs() {
+        const int vertices = static_cast<int>(adjacency_begin_.size()) - 1;
+        pre_.assign(vertices, -1);
+        subtree_size_.assign(vertices, 1);
+        leaf_count_.assign(vertices, 0);
+        depth_.assign(vertices, 0);
+        root_.assign(vertices, -1);
+        parent_edge_.assign(vertices, -1);
+        label_.assign(edges_.size(), 0);
+        tree_child_.assign(edges_.size(), -1);
+        order_.reserve(vertices);
+
+        std::vector<std::uint64_t> xor_sum(vertices, 0);
+        std::uint64_t random_state = 0x9e3779b97f4a7c15ULL;
+        const auto next_random = [&] {
+            std::uint64_t z = (random_state += 0x9e3779b97f4a7c15ULL);
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            return z ^ (z >> 31);
+        };
+
+        std::vector<int> next_adjacency(adjacency_begin_.begin(), adjacency_begin_.end() - 1);
+        std::vector<int> stack;
+        for (int start = 0; start < vertices; ++start) {
+            if (pre_[start] >= 0)
+                continue;
+            roots_.push_back(start);
+            pre_[start] = static_cast<int>(order_.size());
+            order_.push_back(start);
+            root_[start] = start;
+            stack.push_back(start);
+            while (!stack.empty()) {
+                const int u = stack.back();
+                if (next_adjacency[u] == adjacency_begin_[u + 1]) {
+                    stack.pop_back();
+                    continue;
+                }
+                const int e = adjacency_[next_adjacency[u]++];
+                if (e == parent_edge_[u])
+                    continue;
+                const int w = edges_[e].u == u ? edges_[e].v : edges_[e].u;
+                if (pre_[w] < 0) {
+                    parent_edge_[w] = e;
+                    tree_child_[e] = w;
+                    depth_[w] = depth_[u] + 1;
+                    root_[w] = start;
+                    pre_[w] = static_cast<int>(order_.size());
+                    order_.push_back(w);
+                    stack.push_back(w);
+                } else if (pre_[w] < pre_[u]) {
+                    label_[e] = next_random();
+                    xor_sum[u] ^= label_[e];
+                    xor_sum[w] ^= label_[e];
+                }
+            }
+        }
+
+        for (int i = static_cast<int>(order_.size()) - 1; i >= 0; --i) {
+            const int v = order_[i];
+            if (v < leaves_)
+                ++leaf_count_[v];
+            const int e = parent_edge_[v];
+            if (e < 0)
+                continue;
+            label_[e] = xor_sum[v];
+            const int parent = edges_[e].u == v ? edges_[e].v : edges_[e].u;
+            xor_sum[parent] ^= xor_sum[v];
+            subtree_size_[parent] += subtree_size_[v];
+            leaf_count_[parent] += leaf_count_[v];
+        }
     }
 
-    [[nodiscard]] std::optional<CutAwareCluster> finalize_best() {
-        if (!best_.has_value())
+    [[nodiscard]] std::optional<CutAwareCluster> verified_cluster(std::vector<int> leaves) const {
+        auto first = representation_for_leaf_set(info_[0], leaves);
+        if (!first.has_value())
             return std::nullopt;
-        std::ranges::sort(best_->leaves);
-        return best_;
-    }
-
-    [[nodiscard]] std::vector<Seed> ordered_seeds(
-        const int side,
-        const int preferred_seed_limit) const {
-        std::vector<Seed> seeds;
-        seeds.reserve(info_[side].components.size() + info_[side].choices.size());
-
-        std::vector<int> components(info_[side].components.size());
-        std::iota(components.begin(), components.end(), 0);
-        std::ranges::sort(components, [&](const int lhs, const int rhs) {
-            const auto &a = info_[side].components[lhs];
-            const auto &b = info_[side].components[rhs];
-            return a.end - a.begin < b.end - b.begin;
-        });
-        for (const int component : components) {
-            const auto &range = info_[side].components[component];
-            const int leaf_count = range.end - range.begin;
-            const bool preferred = preferred_seed_size(leaf_count, preferred_seed_limit);
-            seeds.push_back(Seed{
-                .kind = SeedKind::COMPONENT,
-                .index = component,
-                .lower_bound = leaf_count,
-                .intervals = {{{range.begin, range.end}, {0, 0}}},
-                .interval_count = 1,
-                .preferred = preferred,
-            });
-        }
-
-        for (int i = 1; i < static_cast<int>(info_[side].choices.size()); ++i) {
-            const auto &choice = info_[side].choices[i];
-            const bool preferred = preferred_seed_size(choice.leaf_count, preferred_seed_limit);
-            seeds.push_back(Seed{
-                .kind = SeedKind::CHOICE,
-                .index = i,
-                .lower_bound = choice.leaf_count,
-                .intervals = choice.intervals,
-                .interval_count = choice.interval_count,
-                .preferred = preferred,
-            });
-        }
-        if (preferred_seed_side_leaves_.has_value()) {
-            std::ranges::stable_sort(seeds, [&](const Seed &lhs, const Seed &rhs) {
-                const int lhs_side = std::min(lhs.lower_bound, total_leaves_ - lhs.lower_bound);
-                const int rhs_side = std::min(rhs.lower_bound, total_leaves_ - rhs.lower_bound);
-                if (lhs_side != rhs_side)
-                    return lhs_side < rhs_side;
-                return lhs.lower_bound < rhs.lower_bound;
-            });
-        }
-        return seeds;
-    }
-
-    void set_selected_seed(const int side, const Seed &seed) {
-        if (seed.kind == SeedKind::COMPONENT) {
-            set_selected_component(side, seed.index);
-        } else {
-            set_selected_choice(side, info_[side].choices[seed.index]);
-        }
-    }
-
-    [[nodiscard]] CutAwareCluster complement_cluster(const CutAwareCluster &cluster) const {
-        std::vector<char> in_cluster(total_leaves_, 0);
-        for (const int leaf : cluster.leaves)
-            in_cluster[leaf] = 1;
-
-        CutAwareCluster complement;
-        complement.leaves.reserve(total_leaves_ - static_cast<int>(cluster.leaves.size()));
-        for (int leaf = 0; leaf < total_leaves_; ++leaf) {
-            if (!in_cluster[leaf])
-                complement.leaves.push_back(leaf);
-        }
-        complement.representation = {
-            complement_representation(cluster.representation[0], info_[0]),
-            complement_representation(cluster.representation[1], info_[1]),
+        auto second = representation_for_leaf_set(info_[1], leaves);
+        if (!second.has_value())
+            return std::nullopt;
+        std::ranges::sort(leaves);
+        return CutAwareCluster{
+            .leaves = std::move(leaves),
+            .representation = {std::move(*first), std::move(*second)},
         };
-        return complement;
     }
 
-    [[nodiscard]] bool representation_matches_leaves(
-        const int side,
-        const CutAwareRepresentation &representation,
-        const std::vector<int> &leaves) const {
-        if (++representation_stamp_ == std::numeric_limits<int>::max()) {
-            std::ranges::fill(representation_mark_, 0);
-            representation_stamp_ = 1;
-        }
-        return maffe::detail::representation_matches_leaves(
-            info_[side],
-            representation,
-            leaves,
-            representation_mark_,
-            representation_stamp_);
-    }
-
-    [[nodiscard]] bool cluster_representation_matches_leaves(const CutAwareCluster &cluster) const {
-        return representation_matches_leaves(0, cluster.representation[0], cluster.leaves) &&
-            representation_matches_leaves(1, cluster.representation[1], cluster.leaves);
-    }
-
-    [[nodiscard]] static bool intervals_cover(
-        const std::array<Interval, 2> &cover,
-        const int cover_count,
-        const Interval target) {
-        int cursor = target.begin;
-        for (int i = 0; i < cover_count && cursor < target.end; ++i) {
-            if (cover[i].end <= cursor)
-                continue;
-            if (cover[i].begin > cursor)
-                return false;
-            cursor = std::max(cursor, cover[i].end);
-        }
-        return cursor >= target.end;
-    }
-
-    [[nodiscard]] static bool intervals_cover(
-        const std::vector<Interval> &cover,
-        const Interval target) {
-        int cursor = target.begin;
-        for (const auto interval : cover) {
-            if (interval.end <= cursor)
-                continue;
-            if (interval.begin > cursor)
-                return false;
-            cursor = std::max(cursor, interval.end);
-            if (cursor >= target.end)
-                return true;
-        }
-        return cursor >= target.end;
-    }
-
-    [[nodiscard]] static bool seed_is_covered_by_intervals(
-        const Seed &seed,
-        const std::vector<Interval> &cover) {
-        for (int i = 0; i < seed.interval_count; ++i) {
-            if (!intervals_cover(cover, seed.intervals[i]))
-                return false;
-        }
-        return true;
-    }
-
-    [[nodiscard]] static bool seed_contains_seed(const Seed &container, const Seed &contained) {
-        for (int i = 0; i < contained.interval_count; ++i) {
-            if (!intervals_cover(container.intervals, container.interval_count, contained.intervals[i]))
-                return false;
-        }
-        return true;
-    }
-
-    void mark_seeds_dominated_by_closed_cluster(
-        const int seed_side,
-        const std::vector<Seed> &seeds,
-        std::vector<char> &skip_seed,
-        const int current_seed,
-        const CutAwareCluster &cluster) const {
-        const int cluster_size = static_cast<int>(cluster.leaves.size());
-        if (cluster_size == target_cluster_leaves())
-            return;
-
-        std::vector<Interval> coverage;
-        coverage.reserve(cluster.representation[seed_side].components.size() + 2);
-        append_representation_intervals(info_[seed_side], cluster.representation[seed_side], coverage);
-        normalize_intervals(coverage);
-        const bool current_seed_is_in_cluster = seed_is_covered_by_intervals(seeds[current_seed], coverage);
-        for (int i = 0; i < static_cast<int>(seeds.size()); ++i) {
-            if (skip_seed[i])
-                continue;
-            if (!seed_is_covered_by_intervals(seeds[i], coverage))
-                continue;
-
-            // Closed clusters induce seed implications. Below target, every seed inside the cluster is dominated.
-            // Above target, a seed between the current seed and its closure is in the same closure SCC.
-            if (cluster_size < target_cluster_leaves() ||
-                (current_seed_is_in_cluster && seed_contains_seed(seeds[i], seeds[current_seed]))) {
-                skip_seed[i] = 1;
-            }
-        }
-    }
-
-    [[nodiscard]] bool consider_cluster(CutAwareCluster cluster) {
-        const int size = static_cast<int>(cluster.leaves.size());
-        if (size < 2 || size > total_leaves_ - 2)
-            return false;
-        if (!cluster_representation_matches_leaves(cluster))
-            return false;
-        if (!best_.has_value() || better_size(size, static_cast<int>(best_->leaves.size())))
-            best_ = std::move(cluster);
-        return true;
-    }
-
-    void clear_selected() {
-        clear_selected_side(0);
-        clear_selected_side(1);
-    }
-
-    void clear_selected_side(const int side) {
-        for (const int leaf : selected_leaves_[side])
-            selected_[side][leaf] = 0;
-        selected_leaves_[side].clear();
-        selected_inverted_[side] = false;
-    }
-
-    void add_marked_leaf(const int side, const int leaf) {
-        if (selected_[side][leaf])
-            return;
-        selected_[side][leaf] = 1;
-        selected_leaves_[side].push_back(leaf);
-    }
-
-    [[nodiscard]] bool is_selected(const int side, const int leaf) const {
-        return selected_inverted_[side] ? !selected_[side][leaf] : selected_[side][leaf];
-    }
-
-    [[nodiscard]] int selected_leaf_count(const int side) const {
-        const int marked = static_cast<int>(selected_leaves_[side].size());
-        return selected_inverted_[side] ? total_leaves_ - marked : marked;
-    }
-
-    void add_leaf_order_interval_marks(
-        const int side,
-        const std::vector<int> &leaf_order,
-        const int begin,
-        const int end) {
-        for (int pos = begin; pos < end; ++pos)
-            add_marked_leaf(side, leaf_order[pos]);
-    }
-
-    void set_selected_intervals(
-        const int side,
-        const std::vector<int> &leaf_order,
-        const std::array<Interval, 2> &intervals,
-        const int interval_count,
-        const int leaf_count) {
-        clear_selected_side(side);
-        if (leaf_count <= total_leaves_ / 2) {
-            selected_inverted_[side] = false;
-            selected_leaves_[side].reserve(leaf_count);
-            for (int i = 0; i < interval_count; ++i)
-                add_leaf_order_interval_marks(side, leaf_order, intervals[i].begin, intervals[i].end);
-            return;
-        }
-
-        selected_inverted_[side] = true;
-        selected_leaves_[side].reserve(total_leaves_ - leaf_count);
-        int cursor = 0;
-        for (int i = 0; i < interval_count; ++i) {
-            add_leaf_order_interval_marks(side, leaf_order, cursor, intervals[i].begin);
-            cursor = intervals[i].end;
-        }
-        add_leaf_order_interval_marks(side, leaf_order, cursor, total_leaves_);
-    }
-
-    void set_selected_component(const int side, const int component) {
-        const auto &range = info_[side].components[component];
-        set_selected_intervals(
-            side,
-            info_[side].leaf_order,
-            {{{range.begin, range.end}, {0, 0}}},
-            1,
-            range.end - range.begin);
-    }
-
-    void set_selected_choice(const int side, const PartialChoice &choice) {
-        set_selected_intervals(
-            side,
-            info_[side].leaf_order,
-            choice.intervals,
-            choice.interval_count,
-            choice.leaf_count);
-    }
-
-    void set_selected_completion(const int side, const Completion &completion) {
-        clear_selected_side(side);
-        selected_inverted_[side] = completion.inverted;
-        selected_leaves_[side].reserve(completion.leaves.size());
-        for (const int leaf : completion.leaves)
-            add_marked_leaf(side, leaf);
-    }
-
-    void consider_whole_component_clusters() {
-        const int comp0 = static_cast<int>(info_[0].components.size());
-        const int comp1 = static_cast<int>(info_[1].components.size());
-        std::vector<std::vector<int>> adj0(comp0);
-        std::vector<std::vector<int>> adj1(comp1);
-        std::vector<std::pair<int, int>> edges;
-        edges.reserve(total_leaves_);
-        for (int leaf = 0; leaf < total_leaves_; ++leaf) {
-            edges.emplace_back(info_[0].component_of_leaf[leaf], info_[1].component_of_leaf[leaf]);
-        }
-        std::ranges::sort(edges);
-        edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
-        for (const auto [a, b] : edges) {
-            adj0[a].push_back(b);
-            adj1[b].push_back(a);
-        }
-
-        std::vector<char> seen0(comp0, 0);
-        std::vector<char> seen1(comp1, 0);
-        for (int start = 0; start < comp0; ++start) {
-            if (seen0[start])
-                continue;
-            std::vector<int> comps0;
-            std::vector<int> comps1;
-            std::vector<std::pair<int, int>> queue = {{0, start}};
-            seen0[start] = 1;
-            for (std::size_t head = 0; head < queue.size(); ++head) {
-                const auto [side, id] = queue[head];
-                if (side == 0) {
-                    comps0.push_back(id);
-                    for (const int next : adj0[id]) {
-                        if (!seen1[next]) {
-                            seen1[next] = 1;
-                            queue.emplace_back(1, next);
-                        }
-                    }
-                } else {
-                    comps1.push_back(id);
-                    for (const int next : adj1[id]) {
-                        if (!seen0[next]) {
-                            seen0[next] = 1;
-                            queue.emplace_back(0, next);
-                        }
-                    }
-                }
-            }
-            int leaf_count = 0;
-            for (const int component : comps0)
-                leaf_count += info_[0].components[component].end - info_[0].components[component].begin;
-            CutAwareCluster cluster;
-            cluster.representation[0].components = comps0;
-            cluster.representation[1].components = comps1;
-            cluster.leaves.reserve(leaf_count);
-            for (const int component : comps0) {
-                const auto &range = info_[0].components[component];
-                for (int pos = range.begin; pos < range.end; ++pos)
-                    cluster.leaves.push_back(info_[0].leaf_order[pos]);
-            }
-            static_cast<void>(consider_cluster(std::move(cluster)));
-            if (has_optimal_target_cluster())
+    // Atoms with one leaf (or all but one) are too small on their own, but a
+    // union of atoms is still a cluster if it removes at most one edge per
+    // forest: a component of U with anything, a first-forest atom with a
+    // second-forest atom, or two atoms of the same cut pair. Two such leaves
+    // give a cluster of size 2.
+    [[nodiscard]] std::optional<CutAwareCluster> best_union_of_single_leaf_atoms() const {
+        struct Single {
+            int leaf = -1;
+            Cut cut = Cut::NONE;
+        };
+        std::vector<Single> singles;
+        for (const Candidate &candidate : single_leaf_atoms_) {
+            if (singles.size() >= constants::cut_aware_single_leaf_atom_limit)
                 break;
-        }
-    }
-
-    void reset_sparse_work(const int side) {
-        if (dense_work_dirty_[side]) {
-            std::fill(node_touched_[side].begin(), node_touched_[side].end(), 0);
-            std::fill(component_touched_[side].begin(), component_touched_[side].end(), 0);
-            std::fill(first_leaf_[side].begin(), first_leaf_[side].end(), -1);
-            std::fill(best_zero_node_[side].begin(), best_zero_node_[side].end(), -1);
-            std::fill(best_zero_size_[side].begin(), best_zero_size_[side].end(), 0);
-            dense_work_dirty_[side] = false;
-        } else {
-            for (const int node : touched_nodes_[side])
-                node_touched_[side][node] = 0;
-            for (const int component : touched_components_[side]) {
-                component_touched_[side][component] = 0;
-                first_leaf_[side][component] = -1;
-                best_zero_node_[side][component] = -1;
-                best_zero_size_[side][component] = 0;
+            std::vector<int> leaves = materialize(candidate);
+            if (candidate.size == 1) {
+                singles.push_back({.leaf = leaves.front(), .cut = candidate.cut});
+                continue;
             }
+            std::vector<char> in_set(leaves_, 0);
+            for (const int leaf : leaves)
+                in_set[leaf] = 1;
+            const int missing = static_cast<int>(std::ranges::find(in_set, 0) - in_set.begin());
+            singles.push_back({.leaf = missing, .cut = candidate.cut});
         }
-        touched_nodes_[side].clear();
-        touched_components_[side].clear();
-    }
-
-    [[nodiscard]] int representation_leaf_count(
-        const int side,
-        const CutAwareRepresentation &representation) const {
-        return maffe::detail::representation_leaf_count(info_[side], representation);
-    }
-
-    void append_representation_leaves(
-        const int side,
-        const CutAwareRepresentation &representation,
-        std::vector<int> &leaves) const {
-        maffe::detail::append_representation_leaves(info_[side], representation, leaves);
-    }
-
-    [[nodiscard]] Completion finish_completion_from_counts(
-        const int side,
-        const std::vector<int> &touched_components,
-        const bool use_cached_zero_subtree,
-        const bool node_counts_are_unselected = false) const {
-        const auto &node_touched = node_touched_[side];
-        const auto &component_touched = component_touched_[side];
-        const auto &first_leaf = first_leaf_[side];
-        const auto selected_count_at = [&](const int node) {
-            if (!node_counts_are_unselected)
-                return node_touched[node];
-            return info_[side].subtree_end[node] - info_[side].subtree_begin[node] - node_touched[node];
+        const auto compatible = [](const Cut a, const Cut b) {
+            // Two cut-pair atoms qualify when they share their pair.
+            return a == Cut::NONE || b == Cut::NONE || (a == Cut::FIRST && b == Cut::SECOND) ||
+                (a == Cut::SECOND && b == Cut::FIRST) || (a == Cut::BOTH && b == Cut::BOTH);
         };
+        for (std::size_t i = 0; i < singles.size(); ++i) {
+            for (std::size_t j = i + 1; j < singles.size(); ++j) {
+                if (singles[i].leaf == singles[j].leaf || !compatible(singles[i].cut, singles[j].cut))
+                    continue;
+                if (auto cluster = verified_cluster({singles[i].leaf, singles[j].leaf}))
+                    return cluster;
+            }
+        }
+        return std::nullopt;
+    }
 
-        Completion completion;
-        int best_component = -1;
-        int best_saving = 0;
-        CutAwareRepresentation best_partial;
-        for (const int component : touched_components) {
-            const int whole = info_[side].components[component].end - info_[side].components[component].begin;
-            if (component_touched[component] == whole) {
-                completion.representation.components.push_back(component);
+    void add_candidate(const Candidate &candidate) {
+        if (candidate.size >= 2 && candidate.size <= leaves_ - 2)
+            candidates_.push_back(candidate);
+        else if (leaves_ >= 4 && (candidate.size == 1 || candidate.size == leaves_ - 1))
+            single_leaf_atoms_.push_back(candidate);
+    }
+
+    // Both sides of removing the edges that cut off subtree(outer) - subtree(inner).
+    void add_both_sides(const int root, const int outer, const int inner, const Cut cut) {
+        const int size = leaf_count_[outer] - (inner >= 0 ? leaf_count_[inner] : 0);
+        add_candidate({.root = root, .outer = outer, .inner = inner, .complement = false, .size = size, .cut = cut});
+        add_candidate({.root = root, .outer = outer, .inner = inner, .complement = true, .size = leaf_count_[root] - size, .cut = cut});
+    }
+
+    [[nodiscard]] bool contains(const int ancestor, const int v) const {
+        return pre_[ancestor] <= pre_[v] && pre_[v] < pre_[ancestor] + subtree_size_[ancestor];
+    }
+
+    void collect_candidates() {
+        for (const int root : roots_)
+            add_candidate({.root = root, .outer = root, .inner = -1, .complement = false, .size = leaf_count_[root]});
+
+        // Bridges: each alone, and each with the nearest bridge of the other
+        // forest above it, which cuts off the part between them.
+        std::vector<std::array<int, 2>> bridge_above(order_.size(), {-1, -1});
+        for (const int v : order_) {
+            const int e = parent_edge_[v];
+            if (e < 0)
                 continue;
-            }
-
-            int bottom_node = first_leaf[component];
-            while (selected_count_at(bottom_node) < component_touched[component]) {
-                const int parent = instance_.trees[side].parent[bottom_node];
-                if (parent < 0 || info_[side].component_of_node[parent] != component)
-                    break;
-                bottom_node = parent;
-            }
-            CutAwareRepresentation partial{
-                .partial_kind = CutAwarePartialKind::BOTTOM,
-                .partial_component = component,
-                .partial_node = bottom_node,
-                .components = {},
-            };
-            int partial_size = info_[side].subtree_end[bottom_node] - info_[side].subtree_begin[bottom_node];
-
-            int best_zero_node = -1;
-            int best_zero_size = 0;
-            if (use_cached_zero_subtree) {
-                best_zero_node = best_zero_node_[side][component];
-                best_zero_size = best_zero_size_[side][component];
-            } else {
-                for (const int node : info_[side].component_nodes[component]) {
-                    if (selected_count_at(node) != 0)
-                        continue;
-                    const int size = info_[side].subtree_end[node] - info_[side].subtree_begin[node];
-                    if (size > best_zero_size) {
-                        best_zero_size = size;
-                        best_zero_node = node;
-                    }
-                }
-            }
-            if (best_zero_size > 0) {
-                const int top_size = whole - best_zero_size;
-                if (top_size < partial_size) {
-                    partial = CutAwareRepresentation{
-                        .partial_kind = CutAwarePartialKind::TOP,
-                        .partial_component = component,
-                        .partial_node = best_zero_node,
-                        .components = {},
-                    };
-                    partial_size = top_size;
-                }
-            }
-
-            const int saving = whole - partial_size;
-            if (saving > best_saving) {
-                best_saving = saving;
-                best_component = component;
-                best_partial = partial;
-            }
-            completion.representation.components.push_back(component);
-        }
-
-        if (best_component >= 0) {
-            completion.representation.components.erase(
-                std::ranges::find(completion.representation.components, best_component));
-            completion.representation.partial_kind = best_partial.partial_kind;
-            completion.representation.partial_component = best_partial.partial_component;
-            completion.representation.partial_node = best_partial.partial_node;
-        }
-
-        completion.leaf_count = representation_leaf_count(side, completion.representation);
-        if (2 * completion.leaf_count <= total_leaves_) {
-            append_representation_leaves(side, completion.representation, completion.leaves);
-        } else {
-            completion.inverted = true;
-            completion.inverse_representation =
-                complement_representation(completion.representation, info_[side]);
-            append_representation_leaves(side, completion.inverse_representation, completion.leaves);
-        }
-        return completion;
-    }
-
-    [[nodiscard]] Completion finish_inverted_completion_from_counts(
-        const int side,
-        const std::vector<int> &touched_components,
-        const bool use_cached_zero_subtree) const {
-        const auto &unselected_node_count = node_touched_[side];
-        const auto &unselected_component_count = component_touched_[side];
-        const auto &first_leaf = first_leaf_[side];
-        const auto selected_count_at = [&](const int node) {
-            return info_[side].subtree_end[node] - info_[side].subtree_begin[node] - unselected_node_count[node];
-        };
-
-        Completion completion;
-        completion.inverted = true;
-        int best_component = -1;
-        int best_saving = 0;
-        int best_first_leaf = total_leaves_;
-        CutAwareRepresentation best_partial;
-        for (const int component : touched_components) {
-            const int whole = info_[side].components[component].end - info_[side].components[component].begin;
-            const int selected = whole - unselected_component_count[component];
-            if (selected <= 0) {
-                completion.inverse_representation.components.push_back(component);
+            const int parent = edges_[e].u == v ? edges_[e].v : edges_[e].u;
+            bridge_above[v] = bridge_above[parent];
+            if (label_[e] != 0)
                 continue;
-            }
-
-            int bottom_node = first_leaf[component];
-            while (selected_count_at(bottom_node) < selected) {
-                const int parent = instance_.trees[side].parent[bottom_node];
-                if (parent < 0 || info_[side].component_of_node[parent] != component)
-                    break;
-                bottom_node = parent;
-            }
-            CutAwareRepresentation partial{
-                .partial_kind = CutAwarePartialKind::BOTTOM,
-                .partial_component = component,
-                .partial_node = bottom_node,
-                .components = {},
-            };
-            int partial_size = info_[side].subtree_end[bottom_node] - info_[side].subtree_begin[bottom_node];
-
-            int best_zero_node = -1;
-            int best_zero_size = 0;
-            if (use_cached_zero_subtree) {
-                best_zero_node = best_zero_node_[side][component];
-                best_zero_size = best_zero_size_[side][component];
-            } else {
-                for (const int node : info_[side].component_nodes[component]) {
-                    if (selected_count_at(node) != 0)
-                        continue;
-                    const int size = info_[side].subtree_end[node] - info_[side].subtree_begin[node];
-                    if (size > best_zero_size) {
-                        best_zero_size = size;
-                        best_zero_node = node;
-                    }
-                }
-            }
-            if (best_zero_size > 0) {
-                const int top_size = whole - best_zero_size;
-                if (top_size < partial_size) {
-                    partial = CutAwareRepresentation{
-                        .partial_kind = CutAwarePartialKind::TOP,
-                        .partial_component = component,
-                        .partial_node = best_zero_node,
-                        .components = {},
-                    };
-                    partial_size = top_size;
-                }
-            }
-
-            const int saving = whole - partial_size;
-            if (saving > best_saving ||
-                (saving == best_saving && first_leaf[component] < best_first_leaf)) {
-                best_saving = saving;
-                best_component = component;
-                best_first_leaf = first_leaf[component];
-                best_partial = partial;
-            }
+            const int forest = edges_[e].forest;
+            add_both_sides(root_[v], v, -1, forest == 0 ? Cut::FIRST : Cut::SECOND);
+            if (const int upper = bridge_above[v][1 - forest]; upper >= 0)
+                add_both_sides(root_[v], upper, v, Cut::BOTH);
+            bridge_above[v][forest] = v;
         }
 
-        if (best_component >= 0) {
-            completion.inverse_representation.partial_kind =
-                best_partial.partial_kind == CutAwarePartialKind::BOTTOM
-                    ? CutAwarePartialKind::TOP
-                    : CutAwarePartialKind::BOTTOM;
-            completion.inverse_representation.partial_component = best_partial.partial_component;
-            completion.inverse_representation.partial_node = best_partial.partial_node;
+        std::vector<int> labelled;
+        for (int e = 0; e < static_cast<int>(edges_.size()); ++e) {
+            if (label_[e] != 0)
+                labelled.push_back(e);
         }
-        completion.leaf_count =
-            total_leaves_ - representation_leaf_count(side, completion.inverse_representation);
-        append_representation_leaves(side, completion.inverse_representation, completion.leaves);
-        return completion;
-    }
-
-    [[nodiscard]] Completion complete_side_dense(const int side) {
-        auto &node_touched = node_touched_[side];
-        std::fill(node_touched.begin(), node_touched.end(), 0);
-        auto &component_touched = component_touched_[side];
-        std::fill(component_touched.begin(), component_touched.end(), 0);
-        auto &first_leaf = first_leaf_[side];
-        std::fill(first_leaf.begin(), first_leaf.end(), -1);
-        std::vector<int> touched_components;
-        touched_components.reserve(info_[side].components.size());
-
-        for (int leaf = 0; leaf < total_leaves_; ++leaf) {
-            if (!is_selected(side, leaf))
-                continue;
-            node_touched[leaf] = 1;
-            const int component = info_[side].component_of_leaf[leaf];
-            if (component_touched[component]++ == 0) {
-                touched_components.push_back(component);
-                first_leaf[component] = leaf;
-            } else if (leaf < first_leaf[component]) {
-                first_leaf[component] = leaf;
-            }
-        }
-        for (int node = instance_.trees[side].leaves(); node < instance_.trees[side].vertices(); ++node) {
-            const auto [left, right] = info_[side].children[node];
-            node_touched[node] = (left >= 0 ? node_touched[left] : 0) + (right >= 0 ? node_touched[right] : 0);
-        }
-
-        touched_nodes_[side].clear();
-        touched_components_[side].clear();
-        dense_work_dirty_[side] = true;
-        return finish_completion_from_counts(side, touched_components, false);
-    }
-
-    void update_best_zero_subtree(const int side, const int component, const int node) {
-        const int size = info_[side].subtree_end[node] - info_[side].subtree_begin[node];
-        const int current = best_zero_node_[side][component];
-        if (size > best_zero_size_[side][component] ||
-            (size == best_zero_size_[side][component] &&
-             (current < 0 || info_[side].component_order[node] < info_[side].component_order[current]))) {
-            best_zero_size_[side][component] = size;
-            best_zero_node_[side][component] = node;
-        }
-    }
-
-    [[nodiscard]] Completion complete_side_sparse(const int side) {
-        if (selected_inverted_[side])
-            throw std::logic_error("cut-aware sparse completion expected explicit selected leaves");
-        reset_sparse_work(side);
-        auto &node_touched = node_touched_[side];
-        auto &component_touched = component_touched_[side];
-        auto &first_leaf = first_leaf_[side];
-
-        for (const int leaf : selected_leaves_[side]) {
-            const int component = info_[side].component_of_leaf[leaf];
-            if (component < 0)
-                throw std::runtime_error("cut-aware cluster reduction selected a missing leaf");
-            if (component_touched[component]++ == 0) {
-                touched_components_[side].push_back(component);
-                first_leaf[component] = leaf;
-            } else if (leaf < first_leaf[component]) {
-                first_leaf[component] = leaf;
-            }
-            for (int node = leaf; node >= 0 && info_[side].component_of_node[node] == component;
-                 node = instance_.trees[side].parent[node]) {
-                if (node_touched[node]++ == 0)
-                    touched_nodes_[side].push_back(node);
-            }
-        }
-
-        std::ranges::sort(touched_components_[side], [&](const int lhs, const int rhs) {
-            return first_leaf[lhs] < first_leaf[rhs];
+        std::ranges::sort(labelled, [&](const int lhs, const int rhs) {
+            return label_[lhs] < label_[rhs];
         });
 
-        for (const int node : touched_nodes_[side]) {
-            const int component = info_[side].component_of_node[node];
-            if (component < 0)
-                continue;
-            const auto [left, right] = info_[side].children[node];
-            if (left >= 0 && node_touched[left] == 0)
-                update_best_zero_subtree(side, component, left);
-            if (right >= 0 && node_touched[right] == 0)
-                update_best_zero_subtree(side, component, right);
+        std::vector<int> tree_edges;
+        for (std::size_t begin = 0; begin < labelled.size();) {
+            std::size_t end = begin + 1;
+            while (end < labelled.size() && label_[labelled[end]] == label_[labelled[begin]])
+                ++end;
+            if (end - begin >= 2)
+                add_cut_pairs(std::span(labelled).subspan(begin, end - begin), tree_edges);
+            begin = end;
         }
-
-        return finish_completion_from_counts(side, touched_components_[side], true);
     }
 
-    [[nodiscard]] int first_selected_leaf_in_component_from_unselected_counts(
-        const int side,
-        const int component) const {
-        int node = info_[side].components[component].root;
-        while (node >= instance_.trees[side].leaves()) {
-            const auto [left, right] = info_[side].children[node];
-            if (left >= 0) {
-                const int left_size = info_[side].subtree_end[left] - info_[side].subtree_begin[left];
-                if (node_touched_[side][left] < left_size) {
-                    node = left;
-                    continue;
-                }
-            }
-            if (right >= 0) {
-                const int right_size = info_[side].subtree_end[right] - info_[side].subtree_begin[right];
-                if (node_touched_[side][right] < right_size) {
-                    node = right;
-                    continue;
-                }
-            }
-            return -1;
+    // Each label class: tree edges on one root path (sorted deepest first) and
+    // at most one back edge covering all of them. Removing two tree edges cuts
+    // off the part between them; removing a tree edge and the back edge cuts
+    // off the subtree below the tree edge.
+    void add_cut_pairs(const std::span<const int> group, std::vector<int> &tree_edges) {
+        tree_edges.clear();
+        int back_edge = -1;
+        for (const int e : group) {
+            if (tree_child_[e] >= 0)
+                tree_edges.push_back(e);
+            else
+                back_edge = e;
         }
-        return node;
-    }
-
-    [[nodiscard]] Completion complete_side_complement_sparse(const int side) {
-        if (!selected_inverted_[side])
-            throw std::logic_error("cut-aware complement completion expected inverted selected leaves");
-        reset_sparse_work(side);
-        auto &unselected_node_count = node_touched_[side];
-        auto &component_count = component_touched_[side];
-        auto &first_leaf = first_leaf_[side];
-
-        for (const int leaf : selected_leaves_[side]) {
-            const int component = info_[side].component_of_leaf[leaf];
-            if (component < 0)
-                throw std::runtime_error("cut-aware cluster reduction selected a missing leaf");
-            if (component_count[component]++ == 0)
-                touched_components_[side].push_back(component);
-            for (int node = leaf; node >= 0 && info_[side].component_of_node[node] == component;
-                 node = instance_.trees[side].parent[node]) {
-                if (unselected_node_count[node]++ == 0)
-                    touched_nodes_[side].push_back(node);
-            }
-        }
-
-        for (const int component : touched_components_[side]) {
-            const int whole = info_[side].components[component].end - info_[side].components[component].begin;
-            const int unselected = component_count[component];
-            const int selected = whole - unselected;
-            if (selected > 0 && selected != whole) {
-                first_leaf[component] = first_selected_leaf_in_component_from_unselected_counts(side, component);
-                if (first_leaf[component] < 0)
-                    throw std::runtime_error("cut-aware cluster reduction lost selected leaves");
-            }
-        }
-
-        for (const int node : touched_nodes_[side]) {
-            const int component = info_[side].component_of_node[node];
-            if (component < 0)
-                continue;
-            const int size = info_[side].subtree_end[node] - info_[side].subtree_begin[node];
-            if (unselected_node_count[node] == size)
-                update_best_zero_subtree(side, component, node);
-        }
-
-        Completion completion = finish_inverted_completion_from_counts(side, touched_components_[side], true);
-        for (const int component : touched_components_[side]) {
-            component_count[component] = 0;
-            first_leaf[component] = -1;
-            best_zero_node_[side][component] = -1;
-            best_zero_size_[side][component] = 0;
-        }
-        for (const int node : touched_nodes_[side])
-            unselected_node_count[node] = 0;
-        touched_nodes_[side].clear();
-        touched_components_[side].clear();
-        return completion;
-    }
-
-    [[nodiscard]] Completion complete_side(const int side) {
-        if (!selected_inverted_[side] &&
-            static_cast<int>(selected_leaves_[side].size()) <= constants::sparse_completion_leaf_limit)
-            return complete_side_sparse(side);
-
-        if (selected_inverted_[side] &&
-            static_cast<int>(selected_leaves_[side].size()) <= constants::sparse_completion_leaf_limit)
-            return complete_side_complement_sparse(side);
-
-        return complete_side_dense(side);
-    }
-
-    [[nodiscard]] bool selected_equals_completion(const int side, const Completion &completion) const {
-        if (selected_leaf_count(side) != completion.leaf_count)
-            return false;
-        if (completion.inverted) {
-            return std::ranges::none_of(completion.leaves, [&](const int leaf) {
-                return is_selected(side, leaf);
-            });
-        }
-        return std::ranges::all_of(completion.leaves, [&](const int leaf) {
-            return is_selected(side, leaf);
+        std::ranges::sort(tree_edges, [&](const int lhs, const int rhs) {
+            return depth_[tree_child_[lhs]] > depth_[tree_child_[rhs]];
         });
-    }
-
-    [[nodiscard]] std::optional<CutAwareCluster> close_from_seed(const int seed_side) {
-        const int other = seed_side ^ 1;
-        while (true) {
-            check_timeout();
-            if (search_budget_exhausted())
-                return std::nullopt;
-            const Completion on_seed = complete_side(seed_side);
-            if (pruned_by_best(on_seed.leaf_count))
-                return std::nullopt;
-
-            set_selected_completion(other, on_seed);
-
-            const Completion on_other = complete_side(other);
-            if (pruned_by_best(on_other.leaf_count))
-                return std::nullopt;
-            if (on_other.leaf_count > total_leaves_ - 2)
-                return std::nullopt;
-
-            if (selected_equals_completion(seed_side, on_other)) {
-                CutAwareCluster cluster;
-                cluster.leaves = on_other.leaves;
-                cluster.representation[seed_side] = on_seed.representation;
-                cluster.representation[other] = on_other.representation;
-                if (on_other.inverted) {
-                    cluster.representation[seed_side] =
-                        on_seed.inverted
-                            ? on_seed.inverse_representation
-                            : complement_representation(on_seed.representation, info_[seed_side]);
-                    cluster.representation[other] = on_other.inverse_representation;
-                    cluster = complement_cluster(cluster);
-                }
-                if (!cluster_representation_matches_leaves(cluster))
-                    return std::nullopt;
-                CutAwareCluster result = cluster;
-                static_cast<void>(consider_cluster(std::move(cluster)));
-                return result;
+        for (std::size_t i = 0; i < tree_edges.size(); ++i) {
+            const int lower = tree_child_[tree_edges[i]];
+            const int forest = edges_[tree_edges[i]].forest;
+            if (back_edge >= 0 && edges_[back_edge].forest != forest)
+                add_both_sides(root_[lower], lower, -1, Cut::BOTH);
+            for (std::size_t j = i + 1; j < tree_edges.size(); ++j) {
+                if (edges_[tree_edges[j]].forest == forest)
+                    continue;
+                const int upper = tree_child_[tree_edges[j]];
+                if (contains(upper, lower))
+                    add_both_sides(root_[lower], upper, lower, Cut::BOTH);
             }
-            set_selected_completion(seed_side, on_other);
         }
     }
+
+    [[nodiscard]] std::vector<int> materialize(const Candidate &candidate) const {
+        std::vector<int> leaves;
+        leaves.reserve(candidate.size);
+        const auto range = [&](const int v) {
+            return std::pair{pre_[v], pre_[v] + subtree_size_[v]};
+        };
+        const auto [outer_begin, outer_end] = range(candidate.outer);
+        const auto [inner_begin, inner_end] = candidate.inner >= 0 ? range(candidate.inner) : std::pair{0, 0};
+        const auto in_set = [&](const int position) {
+            const bool in_outer = outer_begin <= position && position < outer_end;
+            const bool in_inner = inner_begin <= position && position < inner_end;
+            return in_outer && !in_inner;
+        };
+        const auto collect = [&](const int begin, const int end) {
+            for (int position = begin; position < end; ++position) {
+                if (order_[position] < leaves_ && in_set(position) != candidate.complement)
+                    leaves.push_back(order_[position]);
+            }
+        };
+        if (candidate.complement) {
+            const auto [root_begin, root_end] = range(candidate.root);
+            collect(root_begin, outer_begin);
+            collect(inner_begin, inner_end);
+            collect(outer_end, root_end);
+        } else {
+            collect(outer_begin, outer_end);
+        }
+        return leaves;
+    }
+
+    const std::array<ForestInfo, 2> &info_;
+    int leaves_ = 0;
+    std::vector<Edge> edges_;
+    std::vector<int> adjacency_begin_;
+    std::vector<int> adjacency_;
+    std::vector<int> pre_;
+    std::vector<int> order_;
+    std::vector<int> subtree_size_;
+    std::vector<int> leaf_count_;
+    std::vector<int> depth_;
+    std::vector<int> root_;
+    std::vector<int> roots_;
+    std::vector<int> parent_edge_;
+    std::vector<int> tree_child_;
+    std::vector<std::uint64_t> label_;
+    std::vector<Candidate> candidates_;
+    std::vector<Candidate> single_leaf_atoms_;
 };
 
 void validate_cut_aware_instance(const AnnotatedInstance &instance) {
@@ -1982,143 +832,201 @@ class TreeBuilder {
     return summary;
 }
 
-} // namespace
+// The forest restricted to the leaves with a local label, relabelled by it.
+// Each component is restricted on its own (dropping it if no leaf survives)
+// and the surviving component roots are joined by cut edges.
+[[nodiscard]] Tree restrict_forest(
+    const ForestInfo &info,
+    const std::vector<int> &local_leaf,
+    const int leaf_count) {
+    Tree out{
+        .parent = std::vector<int>(leaf_count, -1),
+        .edge_state = std::vector<EdgeState>(leaf_count, EdgeState::UNKNOWN),
+    };
+    const auto join = [&](const int left, const int right, const EdgeState right_state) {
+        const int node = static_cast<int>(out.parent.size());
+        out.parent.push_back(-1);
+        out.edge_state.push_back(EdgeState::UNKNOWN);
+        out.parent[left] = node;
+        out.parent[right] = node;
+        out.edge_state[right] = right_state;
+        return node;
+    };
+    const int leaves = static_cast<int>(info.leaf_order.size());
+    std::vector<int> mapped(info.parent.size(), -1);
+    std::vector<std::pair<int, bool>> stack;
+    int current = -1;
+    for (const ComponentRange &component : info.components) {
+        stack.emplace_back(component.root, false);
+        while (!stack.empty()) {
+            const auto [node, expanded] = stack.back();
+            stack.pop_back();
+            if (node < leaves) {
+                mapped[node] = local_leaf[node];
+                continue;
+            }
+            const auto [left, right] = info.children[node];
+            if (!expanded) {
+                stack.emplace_back(node, true);
+                for (const int child : {right, left}) {
+                    if (child >= 0)
+                        stack.emplace_back(child, false);
+                }
+                continue;
+            }
+            const int a = left >= 0 ? mapped[left] : -1;
+            const int b = right >= 0 ? mapped[right] : -1;
+            mapped[node] = a < 0 ? b : b < 0 ? a : join(a, b, EdgeState::UNKNOWN);
+        }
+        const int root = mapped[component.root];
+        if (root >= 0)
+            current = current < 0 ? root : join(current, root, EdgeState::CUT);
+    }
+    if (static_cast<int>(out.parent.size()) != 2 * leaf_count - 1)
+        throw std::runtime_error("cut-aware cluster reduction lost leaves while restricting a forest");
+    return out;
+}
 
-std::optional<CutAwareReduction> apply_cut_aware_plan(
+struct SolvedCluster {
+    SideSummary summary;
+    bool attach = false;
+};
+
+// Solve a cluster, deciding whether the outside joins its bridge block.
+[[nodiscard]] SolvedCluster solve_cluster(
     const AnnotatedInstance &instance,
+    const std::array<ForestInfo, 2> &info,
+    const CutAwareCluster &cluster,
     SolveContext &context,
     const int objective_offset,
-    CutAwarePlan plan) {
-    const auto &cluster = plan.cluster;
-    const auto &info = plan.info;
-    std::array<CutAwareRepresentation, 2> cluster_representation = {
-        normalize_representation(cluster.representation[0], info[0]),
-        normalize_representation(cluster.representation[1], info[1]),
-    };
-    const int reduction_side_leaves = std::min(
-        static_cast<int>(cluster.leaves.size()),
-        instance.trees.front().leaves() - static_cast<int>(cluster.leaves.size())
-    );
-    const std::array residual_representation = {
-        complement_representation(cluster_representation[0], info[0]),
-        complement_representation(cluster_representation[1], info[1]),
-    };
-    std::vector<char> in_cluster(instance.trees.front().leaves(), 0);
-    for (const int leaf : cluster.leaves)
-        in_cluster[leaf] = 1;
-    std::vector<int> residual_leaves;
-    residual_leaves.reserve(instance.trees.front().leaves() - static_cast<int>(cluster.leaves.size()));
-    for (int leaf = 0; leaf < instance.trees.front().leaves(); ++leaf) {
-        if (!in_cluster[leaf])
-            residual_leaves.push_back(leaf);
-    }
-
-    const bool solve_cluster_side =
-        static_cast<int>(cluster.leaves.size()) <= static_cast<int>(residual_leaves.size());
-    const auto &solved_leaves = solve_cluster_side ? cluster.leaves : residual_leaves;
-    const auto &remaining_leaves = solve_cluster_side ? residual_leaves : cluster.leaves;
-    const auto &solved_representation = solve_cluster_side ? cluster_representation : residual_representation;
-    const auto &remaining_representation = solve_cluster_side ? residual_representation : cluster_representation;
-
-    std::vector<int> representation_mark(instance.trees.front().leaves(), 0);
-    int representation_stamp = 0;
-    const auto matches = [&](const ForestInfo &side_info,
-                             const CutAwareRepresentation &representation,
-                             const std::vector<int> &leaves) {
-        if (++representation_stamp == std::numeric_limits<int>::max()) {
-            std::ranges::fill(representation_mark, 0);
-            representation_stamp = 1;
-        }
-        return representation_matches_leaves(
-            side_info,
-            representation,
-            leaves,
-            representation_mark,
-            representation_stamp);
-    };
-    const bool representation_consistent =
-        matches(info[0], solved_representation[0], solved_leaves) &&
-        matches(info[1], solved_representation[1], solved_leaves) &&
-        matches(info[0], remaining_representation[0], remaining_leaves) &&
-        matches(info[1], remaining_representation[1], remaining_leaves);
-    if (!representation_consistent)
-        throw std::runtime_error("cut-aware cluster reduction produced an inconsistent representation");
-
-    if (2 * static_cast<int>(solved_leaves.size()) > instance.trees.front().leaves() + 2)
-        return std::nullopt;
-
-    const bool attach_capable =
-        solved_representation[0].partial_kind != CutAwarePartialKind::NONE &&
-        solved_representation[1].partial_kind != CutAwarePartialKind::NONE;
-
-    SubinstanceStats stats;
-    const SideBuild solved_without = build_side(
-        instance,
-        info,
-        solved_representation,
-        solved_leaves,
-        false);
-    bool attach = false;
-    Result solved_result;
-    const SideBuild *solved_build = &solved_without;
-    std::optional<SideBuild> solved_with;
-    if (attach_capable) {
-        solved_with = build_side(
-            instance,
-            info,
-            solved_representation,
-            solved_leaves,
-            true);
-        const auto related = solve_related_side(
-            solved_with->instance,
-            solved_without.instance,
-            context,
-            objective_offset,
-            stats);
-        attach = should_attach_placeholder(
-            related.with_result,
-            related.without_result,
-            "cut-aware cluster reduction",
-            "cut-aware dummy");
-#if MAFFE_COMPETITION_HEURISTIC_BUILD
-        if (attach && !has_nonempty_placeholder_block(related.with_result, solved_with->placeholder))
-            attach = false;
-#endif
-        solved_result = attach ? related.with_result : related.without_result;
-        if (attach)
-            solved_build = &*solved_with;
-    } else {
-        solved_result = solve_subinstance(stats, solved_without.instance, [&] {
-            return context.solve_residual(
-                solved_without.instance,
-                nullptr,
-                nullptr,
-                nullptr,
-                objective_offset);
+    SubinstanceStats &stats) {
+    const SideBuild without = build_side(instance, info, cluster.representation, cluster.leaves, false);
+    const bool attach_capable = std::ranges::all_of(cluster.representation, [](const CutAwareRepresentation &r) {
+        return r.partial_kind != CutAwarePartialKind::NONE;
+    });
+    if (!attach_capable) {
+        const Result result = solve_subinstance(stats, without.instance, [&] {
+            return context.solve_residual(without.instance, nullptr, nullptr, nullptr, objective_offset);
         });
+        return {.summary = summarize_side_result(result, without), .attach = false};
     }
-    SideSummary solved_summary = summarize_side_result(solved_result, *solved_build);
+    const SideBuild with = build_side(instance, info, cluster.representation, cluster.leaves, true);
+    const auto related = solve_related_side(with.instance, without.instance, context, objective_offset, stats);
+    bool attach = should_attach_placeholder(
+        related.with_result,
+        related.without_result,
+        "cut-aware cluster reduction",
+        "cut-aware dummy");
+#if MAFFE_COMPETITION_HEURISTIC_BUILD
+    if (attach && !has_nonempty_placeholder_block(related.with_result, with.placeholder))
+        attach = false;
+#endif
+    if (attach)
+        return {.summary = summarize_side_result(related.with_result, with), .attach = true};
+    return {.summary = summarize_side_result(related.without_result, without), .attach = false};
+}
 
-    SideBuild remaining_build = build_side(
-        instance,
-        info,
-        remaining_representation,
-        remaining_leaves,
-        attach);
-    const int closed_count = static_cast<int>(solved_summary.closed_blocks.size());
+// Reduce independent clusters at once (see independent_small_clusters). In
+// the residual, a detached cluster disappears and an attached one becomes a
+// placeholder leaf. Replacing it by one of its leaves in its partial component
+// of each forest and restricting the forest puts the placeholder exactly
+// there, so the residual is built in a single pass.
+[[nodiscard]] CutAwareReduction reduce_clusters(
+    const AnnotatedInstance &instance,
+    const std::array<ForestInfo, 2> &info,
+    const std::vector<CutAwareCluster> &clusters,
+    SolveContext &context,
+    const int objective_offset) {
+    const int total_leaves = instance.trees.front().leaves();
+    SubinstanceStats stats;
+    std::vector<SideSummary> bridges;
+    std::vector<std::vector<int>> closed_blocks;
+    std::array<std::vector<int>, 2> anchors;
+    std::vector<char> removed(total_leaves, 0);
+    int reduction_side_leaves = 0;
+    int reduced_count = 0;
+    for (const CutAwareCluster &cluster : clusters) {
+        // Every prefix of the batch is a valid reduction, so a timeout keeps
+        // the clusters solved so far.
+        std::optional<SolvedCluster> attempt;
+        try {
+            attempt = solve_cluster(
+                instance,
+                info,
+                cluster,
+                context,
+                objective_offset + static_cast<int>(closed_blocks.size()),
+                stats);
+        } catch (const SubsolveTimeout &) {
+            if (reduced_count == 0)
+                throw;
+            break;
+        }
+        SolvedCluster &solved = *attempt;
+        ++reduced_count;
+        std::ranges::move(solved.summary.closed_blocks, std::back_inserter(closed_blocks));
+        for (const int leaf : cluster.leaves)
+            removed[leaf] = 1;
+        reduction_side_leaves = std::max(reduction_side_leaves, static_cast<int>(cluster.leaves.size()));
+        if (!solved.attach)
+            continue;
+        for (int forest = 0; forest < 2; ++forest) {
+            const int component = cluster.representation[forest].partial_component;
+            anchors[forest].push_back(*std::ranges::find_if(cluster.leaves, [&](const int leaf) {
+                return info[forest].component_of_leaf[leaf] == component;
+            }));
+        }
+        bridges.push_back(std::move(solved.summary));
+    }
+
+    std::vector<int> kept_leaves;
+    for (int leaf = 0; leaf < total_leaves; ++leaf) {
+        if (!removed[leaf])
+            kept_leaves.push_back(leaf);
+    }
+    const int kept = static_cast<int>(kept_leaves.size());
+    const int residual_leaves = kept + static_cast<int>(bridges.size());
+    AnnotatedInstance residual;
+    for (int forest = 0; forest < 2; ++forest) {
+        std::vector<int> local_leaf(total_leaves, -1);
+        for (int i = 0; i < kept; ++i)
+            local_leaf[kept_leaves[i]] = i;
+        for (int i = 0; i < static_cast<int>(bridges.size()); ++i)
+            local_leaf[anchors[forest][i]] = kept + i;
+        residual.trees.push_back(restrict_forest(info[forest], local_leaf, residual_leaves));
+    }
+
+    const int closed_count = static_cast<int>(closed_blocks.size());
     return CutAwareReduction{
         .reduced = Reduced{
-            .instance = std::move(remaining_build.instance),
-            .lift = [solved_summary = std::move(solved_summary),
-                     remaining_build = std::move(remaining_build)](Result result) mutable {
+            .instance = std::move(residual),
+            .lift = [closed_blocks = std::move(closed_blocks),
+                     bridges = std::move(bridges),
+                     kept_leaves = std::move(kept_leaves)](Result result) mutable {
                 if (!result.feasible)
                     return result;
-                return combine_side_summaries(
-                    std::move(solved_summary),
-                    summarize_side_result(result, remaining_build));
+                const int kept = static_cast<int>(kept_leaves.size());
+                Result combined{.partition = std::move(closed_blocks), .feasible = true};
+                for (const auto &block : result.partition) {
+                    std::vector<int> expanded;
+                    for (const int leaf : block) {
+                        if (leaf < kept) {
+                            expanded.push_back(kept_leaves[leaf]);
+                            continue;
+                        }
+                        const auto &bridge = bridges[leaf - kept].bridge_block;
+                        expanded.insert(expanded.end(), bridge.begin(), bridge.end());
+                    }
+                    if (expanded.empty())
+                        continue;
+                    std::ranges::sort(expanded);
+                    combined.partition.push_back(std::move(expanded));
+                }
+                sort_partition_blocks(combined.partition);
+                return combined;
             },
             .objective_offset = closed_count,
-            .reduction_count = 1,
+            .reduction_count = reduced_count,
             .subinstance_count = stats.solved,
             .largest_subinstance = stats.largest,
             .subinstance_seconds = stats.seconds,
@@ -2127,151 +1035,43 @@ std::optional<CutAwareReduction> apply_cut_aware_plan(
     };
 }
 
-std::optional<CutAwareReduction> apply_batched_full_component_plan(
-    const AnnotatedInstance &instance,
-    SolveContext &context,
-    const int objective_offset,
-    const std::array<ForestInfo, 2> &info) {
-    const int total_leaves = instance.trees.front().leaves();
-    std::vector<FullComponentMatch> matches = find_full_component_matches(
-        info,
-        cut_aware_target_leaves(total_leaves));
-    if (matches.empty())
+} // namespace
+
+std::optional<CutAwareCluster> find_cut_aware_cluster(const AnnotatedInstance &instance) {
+    validate_cut_aware_instance(instance);
+    if (instance.trees[0].leaves() < 4)
         return std::nullopt;
+    const std::array<ForestInfo, 2> info{build_forest_info(instance.trees[0]), build_forest_info(instance.trees[1])};
+    return UnionGraphClusters(instance, info).smallest_cluster();
+}
 
-    std::array<std::vector<char>, 2> removed_component{
-        std::vector<char>(info[0].components.size(), 0),
-        std::vector<char>(info[1].components.size(), 0),
-    };
-    std::vector<char> removed_leaf(total_leaves, 0);
-    std::vector<SideSummary> solved_summaries;
-    SubinstanceStats stats;
-    int removed_leaf_count = 0;
-    int total_objective_offset = 0;
-    int max_reduction_side_leaves = 0;
-
-    for (const FullComponentMatch &match : matches) {
-        const int side_leaves = static_cast<int>(match.leaves.size());
-        if (total_leaves - removed_leaf_count - side_leaves < 2)
-            continue;
-        if (std::ranges::any_of(match.leaves, [&](const int leaf) { return removed_leaf[leaf] != 0; }))
-            continue;
-
-        std::array<CutAwareRepresentation, 2> representation;
-        for (int side = 0; side < 2; ++side)
-            representation[side].components.push_back(match.component[side]);
-
-        const SideBuild solved_build = build_side(
-            instance,
-            info,
-            representation,
-            match.leaves,
-            false);
-        const Result solved_result = solve_subinstance(stats, solved_build.instance, [&] {
-            return context.solve_residual(
-                solved_build.instance,
-                nullptr,
-                nullptr,
-                nullptr,
-                objective_offset + total_objective_offset);
-        });
-        SideSummary solved_summary = summarize_side_result(solved_result, solved_build);
-        total_objective_offset += static_cast<int>(solved_summary.closed_blocks.size());
-        solved_summaries.push_back(std::move(solved_summary));
-        max_reduction_side_leaves = std::max(max_reduction_side_leaves, side_leaves);
-
-        for (int side = 0; side < 2; ++side)
-            removed_component[side][match.component[side]] = 1;
-        for (const int leaf : match.leaves)
-            removed_leaf[leaf] = 1;
-        removed_leaf_count += side_leaves;
-    }
-
-    if (solved_summaries.empty())
-        return std::nullopt;
-
-    std::vector<int> remaining_leaves;
-    remaining_leaves.reserve(total_leaves - removed_leaf_count);
-    for (int leaf = 0; leaf < total_leaves; ++leaf) {
-        if (removed_leaf[leaf] == 0)
-            remaining_leaves.push_back(leaf);
-    }
-
-    std::array<CutAwareRepresentation, 2> remaining_representation;
-    for (int side = 0; side < 2; ++side) {
-        for (int component = 0; component < static_cast<int>(info[side].components.size()); ++component) {
-            if (removed_component[side][component] == 0)
-                remaining_representation[side].components.push_back(component);
-        }
-    }
-    SideBuild remaining_build = build_side(
-        instance,
-        info,
-        remaining_representation,
-        remaining_leaves,
-        false);
-    const int solved_count = static_cast<int>(solved_summaries.size());
-
-    return CutAwareReduction{
-        .reduced = Reduced{
-            .instance = std::move(remaining_build.instance),
-            .lift = [solved_summaries = std::move(solved_summaries),
-                     remaining_build = std::move(remaining_build)](Result result) mutable {
-                if (!result.feasible)
-                    return result;
-                Result combined{
-                    .partition = {},
-                    .feasible = true,
-                };
-                for (auto &summary : solved_summaries) {
-                    combined.partition.insert(
-                        combined.partition.end(),
-                        std::make_move_iterator(summary.closed_blocks.begin()),
-                        std::make_move_iterator(summary.closed_blocks.end()));
-                }
-                SideSummary remaining_summary = summarize_side_result(result, remaining_build);
-                combined.partition.insert(
-                    combined.partition.end(),
-                    std::make_move_iterator(remaining_summary.closed_blocks.begin()),
-                    std::make_move_iterator(remaining_summary.closed_blocks.end()));
-                sort_partition_blocks(combined.partition);
-                return combined;
-            },
-            .objective_offset = total_objective_offset,
-            .reduction_count = solved_count,
-            .subinstance_count = stats.solved,
-            .largest_subinstance = stats.largest,
-            .subinstance_seconds = stats.seconds,
-        },
-        .reduction_side_leaves = max_reduction_side_leaves,
-    };
+std::vector<CutAwareCluster> find_independent_small_clusters(const AnnotatedInstance &instance, const int max_leaves) {
+    validate_cut_aware_instance(instance);
+    if (instance.trees[0].leaves() < 4)
+        return {};
+    const std::array<ForestInfo, 2> info{build_forest_info(instance.trees[0]), build_forest_info(instance.trees[1])};
+    return UnionGraphClusters(instance, info).independent_small_clusters(max_leaves);
 }
 
 std::optional<CutAwareReduction> try_cut_aware_cluster_reduction_impl(
     const AnnotatedInstance &instance,
     SolveContext &context,
-    const int objective_offset,
-    const std::optional<int> preferred_seed_side_leaves) {
+    const int objective_offset) {
     context.check_timeout();
     validate_cut_aware_instance(instance);
     if (instance.trees[0].leaves() < 4)
         return std::nullopt;
 
-    ClosureSearch search(instance, &context, preferred_seed_side_leaves);
-    auto cluster = search.best_small_direct_cluster();
-    if (!cluster.has_value())
-        cluster = search.best_cluster();
-    std::array<ForestInfo, 2> info = std::move(search).take_info();
-    if (!cluster.has_value())
-        return std::nullopt;
-    if (full_component_cluster(*cluster)) {
-        if (auto batched = apply_batched_full_component_plan(instance, context, objective_offset, info))
-            return batched;
+    const std::array<ForestInfo, 2> info{build_forest_info(instance.trees[0]), build_forest_info(instance.trees[1])};
+    const UnionGraphClusters search(instance, info);
+    std::vector<CutAwareCluster> clusters = search.independent_small_clusters(constants::small_cut_aware_cluster_leaves);
+    if (clusters.empty()) {
+        std::optional<CutAwareCluster> cluster = search.smallest_cluster();
+        if (!cluster.has_value())
+            return std::nullopt;
+        clusters.push_back(std::move(*cluster));
     }
-    return apply_cut_aware_plan(instance, context, objective_offset, CutAwarePlan{
-        .cluster = std::move(*cluster),
-        .info = std::move(info),
-    });
+    return reduce_clusters(instance, info, clusters, context, objective_offset);
 }
 
 } // namespace maffe::detail
@@ -2289,7 +1089,6 @@ std::optional<Reduced> try_cut_aware_cluster_reduction(
     int total_subinstance_count = 0;
     int largest_subinstance = 0;
     double total_subinstance_seconds = 0.0;
-    std::optional<int> preferred_seed_side_leaves;
     while (true) {
         std::optional<detail::CutAwareReduction> reduction;
         try {
@@ -2297,8 +1096,7 @@ std::optional<Reduced> try_cut_aware_cluster_reduction(
             reduction = detail::try_cut_aware_cluster_reduction_impl(
                 current,
                 context,
-                objective_offset + total_objective_offset,
-                preferred_seed_side_leaves
+                objective_offset + total_objective_offset
             );
         } catch (const SubsolveTimeout&) {
             break;
@@ -2315,7 +1113,6 @@ std::optional<Reduced> try_cut_aware_cluster_reduction(
         current = std::move(reduced.instance);
         if (reduction->reduction_side_leaves > constants::small_cut_aware_cluster_leaves)
             break;
-        preferred_seed_side_leaves = constants::small_cut_aware_cluster_leaves;
     }
     if (lifts.empty())
         return std::nullopt;

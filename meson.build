@@ -269,6 +269,14 @@ else
     include_directories: include_dirs,
     build_by_default: false,
   ))
+  test('cut-aware-cluster', executable(
+    'test-cut-aware-cluster',
+    'tests/cut_aware_cluster.cpp',
+    include_directories: include_dirs,
+    dependencies: dependencies,
+    link_with: core_lib,
+    build_by_default: false,
+  ))
   if get_option('cli')
     executable(
       'maffe-unrooted',
